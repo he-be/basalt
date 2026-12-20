@@ -255,6 +255,34 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     return attach_bytes(p, context, kv, sessions) + 256 * kMiB;
 }
 
+// [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
+// region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
+// region stays free beside the caches (vision_room)
+bool MuseGlimmerModel::stage_vision(std::string& err) {
+    const Geometry& g = pack_.geo;
+    vision::Geometry vg;
+    const core::Json* kv = pack_.file.meta().get("gguf_kv");
+    if (!kv || !vision::read_geometry(*kv, g.n_embd, g.rms_eps, vg, err)) {
+        err = "--vision: the pack has no image encoder: " + err;
+        return false;
+    }
+    const vision::TensorFind find = [this](const std::string& n, int& type, uint64_t& off, uint64_t& bytes) {
+        const TensorRef* t = pack_.find(n);
+        if (!t) return false;
+        type = t->type, off = t->offset, bytes = t->bytes;
+        return true;
+    };
+    if (!vis_.stage(vg, fd_, find, err)) {
+        err = "vision: " + err;
+        return false;
+    }
+    basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
+                      "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
+                      (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
+                      (double) PromptPath::bytes(g) / (double) kGiB);
+    return true;
+}
+
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
@@ -279,7 +307,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (tp_) {   // [tensor] two ranks, each a shard of every layer (tensor_load.cpp)
         if (req.gpus.cards.size() != 2) return {model::Status::Error, "museglimmer: gpu-mode tensor runs on two cards"};
         if (req.sessions > 1) return {model::Status::Error, "museglimmer: gpu-mode tensor runs one slot (--slots 1)"};
-        if (req.vision) return {model::Status::Error, "museglimmer: gpu-mode tensor does not read pictures yet"};
         cut_.devices = {req.gpus.cards[0].device, req.gpus.cards[1].device};
         device_ = cut_.devices[0];
     }
@@ -301,9 +328,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!tp_load(reads, file, err)) return fail(err);
         load_dev_ = device_;
         if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+        uint64_t vision_extra = 0;
+        if (req.vision) {   // [vision] the tower on rank 0, as on one card (stage_vision)
+            if (!stage_vision(err)) return fail(err);
+            vision_extra = vision_room(pack_, true);
+        }
         pools_.clear();
         for (int c = 0; c < 2; ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
-        return tp_fit(want);
+        return tp_fit(want, vision_extra);
     }
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
@@ -360,21 +392,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     // region stays free beside the caches
     uint64_t vision_extra = 0;
     if (req.vision) {
-        vision::Geometry vg;
-        const core::Json* kv = pack_.file.meta().get("gguf_kv");
-        if (!kv || !vision::read_geometry(*kv, g.n_embd, g.rms_eps, vg, err)) return fail("--vision: the pack has no image encoder: " + err);
-        const vision::TensorFind find = [this](const std::string& n, int& type, uint64_t& off, uint64_t& bytes) {
-            const TensorRef* t = pack_.find(n);
-            if (!t) return false;
-            type = t->type, off = t->offset, bytes = t->bytes;
-            return true;
-        };
-        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        if (!stage_vision(err)) return fail(err);
         vision_extra = vision_room(pack_, true);
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
-                          "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare

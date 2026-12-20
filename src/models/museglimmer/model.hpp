@@ -148,7 +148,8 @@ private:
                      core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool tp_mat_cols(const std::string& name, int64_t rows, int64_t K, Mat& m0, Mat& m1, Mat* x0, Mat* x1, core::LoadPlan& reads, int file,
                      std::string& err);
-    model::Result tp_fit(int64_t want);
+    model::Result tp_fit(int64_t want, uint64_t vision_extra);
+    bool stage_vision(std::string& err);
     bool tp_ = false;
     Geometry tp_geo_;
     std::vector<LayerWeights> layers1_;

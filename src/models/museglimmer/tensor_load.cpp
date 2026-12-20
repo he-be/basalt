@@ -220,7 +220,7 @@ bool MuseGlimmerModel::tp_load(core::LoadPlan& reads, int file, std::string& err
 
 // Each rank's fit at the context once its weights are on: rank 0 the sessions' shared scratch, its own buffers and the
 // exchange's, rank 1 its scratch with the head's rows; each one conversation's cells of its heads past its spare.
-model::Result MuseGlimmerModel::tp_fit(int64_t want) {
+model::Result MuseGlimmerModel::tp_fit(int64_t want, uint64_t vision_extra) {
     const int n_sess = 1;
     const uint64_t reserve =
         (uint64_t) program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0).mib * kMiB;
@@ -238,7 +238,7 @@ model::Result MuseGlimmerModel::tp_fit(int64_t want) {
             const core::OnDevice on(device_of(r));
             core::gpu_mem_info(&free_b, &total_b);
         }
-        const uint64_t spare = r == 0 ? reserve : kSplitMargin;
+        const uint64_t spare = r == 0 ? reserve + vision_extra : kSplitMargin;   // [vision] the encoder runs on rank 0
         core::KvFloorShape shape = kv_floor_shape(tp_geo_, kv_, want, n_sess, has_drafter(), gran, 0, -1, r == 0);
         shape.label = "CUDA" + std::to_string(device_of(r));
         const uint64_t own = (r == 0 ? shared_bytes(tp_geo_, want, kv_, n_sess) + kSessionOwn + tensor_link_bytes(pack_.geo)
