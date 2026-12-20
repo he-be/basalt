@@ -307,6 +307,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
     }
+    tp_ = req.gpus.mode == program::GpuMode::Tensor;
+    if (tp_) {   // [tensor] two ranks, each a shard of every layer (tensor_load.cpp)
+        if (req.gpus.cards.size() != 2) return {model::Status::Error, "museglimmer: gpu-mode tensor runs on two cards"};
+        if (req.sessions > 1) return {model::Status::Error, "museglimmer: gpu-mode tensor runs one slot (--slots 1)"};
+        if (req.vision) return {model::Status::Error, "museglimmer: gpu-mode tensor does not read pictures yet"};
+        cut_.devices = {req.gpus.cards[0].device, req.gpus.cards[1].device};
+        device_ = cut_.devices[0];
+    }
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -319,6 +327,16 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
+    if (tp_) {
+        if (want < 1024 || (g.context_length > 0 && want > g.context_length))
+            return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+        if (!tp_load(reads, file, err)) return fail(err);
+        load_dev_ = device_;
+        if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+        pools_.clear();
+        for (int c = 0; c < 2; ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
+        return tp_fit(want);
+    }
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -455,7 +473,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    const int cards = cut_.cards();
+    const int cards = pool_cards();
     clear_streams_.assign((size_t) cards, nullptr);
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(device_of(c));
@@ -514,11 +532,11 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
 }
 
 uint64_t MuseGlimmerModel::position_bytes(int card) const {
-    const Geometry& g = pack_.geo;
+    const Geometry& g = rank_geo();
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
-    return n;
+        if (!g.swa[(size_t) l] && (card < 0 || tp_ || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
+    return tp_ && card < 0 ? 2 * n : n;
 }
 
 uint64_t MuseGlimmerModel::pool_room(int card) const {

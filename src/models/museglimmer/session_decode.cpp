@@ -47,7 +47,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || m_.cut().split() || m_.tensor() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});

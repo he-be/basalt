@@ -3,6 +3,8 @@
 
 #include "basalt/vision/video.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
@@ -26,10 +28,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        // [tensor] decode windows over both ranks (no prompt path yet); BASALT_DIAG_WINDOW_PROMPT=1 reads any prompt so (the
+        // reference for a tensor run's bits)
+        static const bool window_prompt = [] {
+            const char* e = std::getenv("BASALT_DIAG_WINDOW_PROMPT");
+            return e && e[0] == '1';
+        }();
+        if (window_prompt) n = std::min(n, kRows);
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
+                else if (m_.tensor()) tp_prompt(r.tokens + t0, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
@@ -139,6 +149,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
                                           const model::PrefillCallbacks&) {
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
+    if (m_.tensor()) return {model::Status::NotImplemented, "museglimmer: gpu-mode tensor reads no pictures yet"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done

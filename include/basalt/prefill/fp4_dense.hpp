@@ -40,6 +40,9 @@ void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t
 /// rows are read once: quantize's codes and scales of the same values.
 void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs,
                    void* stream);
+/// As quantize with each row's largest |value| given (rowmax[rows], fp32 rows): a row cut between cards, each card's part
+/// rounded against the whole row's token scale, so the codes are those of quantize over the whole row.
+void quantize_amax_f32(const float* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream);
 void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs, float* xn,
                        void* stream);
 /// As rms_norm_quantize, of BF16 rows (the residual stream); xn (optional) gets the normed rows rounded to BF16.

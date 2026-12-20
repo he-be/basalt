@@ -28,6 +28,7 @@
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/split_run.hpp"
+#include "basalt/models/museglimmer/tp.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,6 +56,33 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 // The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
 // read beside the batch windows (on the reading thread). One session runs no batch window and reads nothing beside one:
 // it has neither `side` nor the batch logits.
+struct Shared;
+struct TpPrompt;   // tensor_prompt.cpp
+struct TpRunPromptDelete {
+    void operator()(TpPrompt* p) const;
+};
+
+/// [tensor] What the two ranks share beside rank 0's scratch (tensor_forward.cpp): rank 1's stream and scratch (with the
+/// head's rows), the exchange's link of each rank, and rank 0's receive buffer of rank 1's logits.
+struct TpRun {
+    int dev[2] = {0, 0};
+    cudaStream_t stream1 = nullptr;      ///< rank 1's windows
+    std::unique_ptr<Shared> sh1;         ///< rank 1's forward scratch
+    tp::Link link[2];
+    float* lrecv = nullptr;              ///< rank 1's head rows [R][its head rows] as rank 0 reads them (before the softcap)
+    float* lsend = nullptr;              ///< the same buffer as rank 1 writes it
+    uint32_t* error_h = nullptr;         ///< a wait that timed out (mapped host)
+    bool p2p = false;                    ///< the ranks write into each other's memory
+    cudaEvent_t ev_dact = nullptr;       ///< the drafter's rows for the head on rank 0 (the drafter's head over both ranks)
+    cudaEvent_t ev_dhead = nullptr;      ///< and rank 1's head rows of them in rank 0's memory
+    std::vector<std::pair<int, void*>> dev_bufs;
+    std::vector<void*> host;
+    std::unique_ptr<TpPrompt, TpRunPromptDelete> prompt;   ///< the prompt chunks' buffers, made by the first
+    ~TpRun();
+    bool init(const MuseGlimmerModel& m, int rows, std::string& err);
+    bool sync() const;
+};
+
 struct Shared {
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
@@ -74,10 +102,11 @@ struct Shared {
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
+    std::unique_ptr<TpRun> tp;                                           // [tensor] rank 1's (tensor_forward.cpp)
     std::vector<void*> bufs;
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
-    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
+    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true, bool draft = true);
 };
 
 class Session final : public model::BatchSession {
@@ -189,7 +218,8 @@ public:
         const KvType t = m_.kv_type();
         return t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
     }
-    size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
+    /// ([tensor] a rank's cell: its key/value head)
+    size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), m_.rank_geo().n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -218,13 +248,13 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
                  bool tree = false);
     bool check(std::string& err);
-    KvSegs kv_segs(int l) const;
+    KvSegs kv_segs(int l, int rank = 0) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
+    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false, int rank = 0);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -247,6 +277,12 @@ private:
     void split_main_body(int rows, int head, int64_t full_keys, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
     bool split_sync() const;
+    // [tensor] tensor_forward.cpp: rank 1's part of the session, a window's two graphs (one a rank)
+    bool tp_init(std::string& err);
+    bool tp_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
+    void tp_body(int rank, int rows, int head, int64_t full_keys, float* logits);
+    bool tp_sync() const;
+    void tp_prompt(const int32_t* tokens, int n, int64_t pos0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
@@ -265,6 +301,8 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
+    std::map<uint64_t, std::vector<core::CapturedGraph>> tp_graphs_;      // [tensor] by window shape, one a rank
+    std::vector<SegKv> caches1_;             // [tensor] rank 1's caches [layer]
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;

@@ -56,6 +56,8 @@ struct LayerWeights {
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// [tensor] the other rank's columns of o and down (the prompt path adds the other rank's half of a row's sum here)
+    Mat o_x, down_x;
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
@@ -75,7 +77,12 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
-    std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
+    std::string gpu_report(int card) const override {
+        if (card < 0) return std::string();
+        if (tp_) return card == 0 ? "rank 0: half of every layer, head rows 0-" + std::to_string(tp_v0_ - 1) + ", embedding, drafter"
+                                  : "rank 1: half of every layer, head rows " + std::to_string(tp_v0_) + "-, embedding";
+        return split_report((size_t) card);
+    }
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -83,6 +90,23 @@ public:
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
+    /// [tensor] gpu-mode tensor over two cards (tensor_load.cpp): rank r's layer shard (its query heads [r n_head/2, ..),
+    /// its key/value head, its half of the MLP), its full embedding, its rows of the head and its norms. Rank 0 is the main
+    /// card's (layer(l) etc.).
+    bool tensor() const { return tp_; }
+    const LayerWeights& layer(int l, int rank) const { return rank ? layers1_[(size_t) l] : layers_[(size_t) l]; }
+    const Mat& embedding(int rank) const { return rank ? embd1_ : embd_; }
+    const Mat& head(int rank) const { return rank ? head1_ : head_; }
+    /// The head the drafter scores its drafts with: whole on the main card (under tensor without P2P a copy beside rank 0's
+    /// rows; with P2P the two ranks' rows, batch_draft.cpp).
+    const Mat& draft_head() const { return tp_ && head_full_.w ? head_full_ : head_; }
+    const float* output_norm(int rank) const { return rank ? output_norm1_ : output_norm_; }
+    /// [tensor] The vocabulary's rows rank 0's head holds (whole 128-row tiles); rank 1 holds the rest.
+    int64_t head_split() const { return tp_v0_; }
+    /// The geometry a rank's forward runs: under tensor its query and key/value heads halved, else the pack's.
+    const Geometry& rank_geo() const { return tp_ ? tp_geo_ : pack_.geo; }
+    /// The cards that hold a pool: a split's cards, the two ranks of tensor, else one.
+    int pool_cards() const { return tp_ ? 2 : cut_.cards(); }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
@@ -133,6 +157,20 @@ private:
     std::string split_part(size_t card) const override;
     model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);
     model::Result split_pools();
+    // [tensor] tensor_load.cpp
+    bool tp_load(core::LoadPlan& reads, int file, std::string& err);
+    bool tp_mat_rows(const std::string& name, int64_t full_rows, int64_t K, const std::vector<std::pair<int64_t, int64_t>>& blocks,
+                     core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool tp_mat_cols(const std::string& name, int64_t rows, int64_t K, Mat& m0, Mat& m1, Mat* x0, Mat* x1, core::LoadPlan& reads, int file,
+                     std::string& err);
+    model::Result tp_fit(int64_t want);
+    bool tp_ = false;
+    Geometry tp_geo_;
+    std::vector<LayerWeights> layers1_;
+    Mat embd1_, head1_, head_full_;
+    float* output_norm1_ = nullptr;
+    int64_t tp_v0_ = 0;
+    uint64_t tp_bytes_[2] = {0, 0};
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
@@ -203,6 +241,14 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false);
+/// [tensor] Rank 1's device bytes beside its weights and pool: its forward scratch with the head's rows (session.cpp).
+uint64_t tensor_card_bytes(const Geometry& g);
+/// [tensor] A rank's prompt chunk buffers (tensor_prompt.cpp; rank 0 with a drafter: every row's residual for its taps).
+uint64_t tensor_prompt_bytes(const Geometry& rank_geo, bool rank0_drafter);
+/// [tensor] The ranks write into each other's memory (P2P both ways; BASALT_TP_LINK=host: the mapped-host path instead).
+bool tensor_p2p(int dev0, int dev1);
+/// [tensor] The exchange's device bytes on rank 0 (the receive slots, flags and rank 1's logits).
+uint64_t tensor_link_bytes(const Geometry& g);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).

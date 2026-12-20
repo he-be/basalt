@@ -97,7 +97,24 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq));
 }
 
-bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
+uint64_t tensor_card_bytes(const Geometry& g) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Shared s;
+    lay_shared(s, g, kRows, false, count, true, false);
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g));
+}
+
+uint64_t tensor_link_bytes(const Geometry& g) {
+    const uint64_t slots = (uint64_t) tp::kSlots * kRows * g.n_embd * 4, flags = 4096;
+    return 2 * core::cuda_malloc_bytes(slots + flags) + core::cuda_malloc_bytes((uint64_t) kRows * g.n_vocab * 4);
+}
+
+bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head, bool draft) {
     R = rows;
     bool ok = true;
     auto a = [&](size_t bytes) -> void* {
@@ -109,7 +126,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq);
+    lay_shared(*this, m.rank_geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -129,8 +146,10 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
+    tp_sync();
     graphs_.clear();
     split_graphs_.clear();
+    tp_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
@@ -149,23 +168,26 @@ bool Session::init(std::string& err) {
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
-    pooled_.resize((size_t) m_.cut().cards());
+    pooled_.resize((size_t) m_.pool_cards());
+    caches1_.assign(m_.tensor() ? (size_t) g_.n_layers : 0, SegKv{});
     uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
     if (!fixed) return false;
-    for (int card = 0; card < m_.cut().cards(); ++card) {
+    for (int card = 0; card < m_.pool_cards(); ++card) {   // [tensor] a rank's caches: its key/value heads of every layer
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
+        const int l0 = m_.tensor() ? 0 : m_.cut().begin(card), l1 = m_.tensor() ? g_.n_layers : m_.cut().end(card);
+        std::vector<SegKv>& cc = m_.tensor() && card > 0 ? caches1_ : caches_;
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
         {
             std::vector<uint64_t> full, ring;
-            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+            pool_cells(m_.rank_geo(), m_.kv_type(), full, ring, ring_cap, l0, l1);
             if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
         size_t full_next = 0, ring_next = 0;
-        for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
-            SegKv& c = caches_[(size_t) l];
+        for (int l = l0; l < l1; ++l) {
+            SegKv& c = cc[(size_t) l];
             if (g_.swa[(size_t) l]) {
                 c.cap = ring_cap;
                 c.k = ring_at[ring_next++];
@@ -225,7 +247,7 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
-    return !m_.cut().split() || split_init(err);
+    return (!m_.cut().split() || split_init(err)) && (!m_.tensor() || tp_init(err));
 }
 
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err) {
