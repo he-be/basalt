@@ -152,7 +152,7 @@ void TpRunPromptDelete::operator()(TpPrompt* p) const { delete p; }
 // A prompt chunk over the two ranks (see the file's head). Queued on the session's stream (rank 0) and rank 1's; the
 // session's stream waits for rank 1 at the end. Every wait on the peer follows, in the calls' order, the peer's record it
 // waits for (a stream waits for an event's last record before the wait is queued).
-void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0) {
+void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0, const float* rows) {
     TpRun& t = *sh_->tp;
     if (!t.prompt) {
         auto p = std::unique_ptr<TpPrompt, TpRunPromptDelete>(new TpPrompt);
@@ -172,7 +172,7 @@ void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0) {
 
     cudaStreamSynchronize(stream_);   // (the staging below; rank 1's stream follows the window before)
     for (int i = 0; i < n; ++i) {
-        P.io_h[i] = tokens[i];
+        P.io_h[i] = tokens ? tokens[i] : 0;
         P.io_h[kChunk + i] = (int32_t) (pos0 + i);
     }
     for (int r = 0; r < 2; ++r) {
@@ -226,7 +226,12 @@ void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0) {
         const auto d = on(r);
         TpPrompt::Rank& k = P.r[r];
         const Mat& em = m_.embedding(r);
-        if (nn[r] > 0) embed_rows(em.w, em.scale, em.rows, k.io + o[r], nn[r], E, g_.rms_eps, k.x, s[r]);
+        if (nn[r] > 0 && rows) {   // [vision] the projector's rows enter the residual stream as they are (PromptPath::picture)
+            cudaMemcpyAsync(k.x, rows + (size_t) o[r] * E, (size_t) nn[r] * E * 4, cudaMemcpyHostToDevice, s[r]);
+            cudaStreamSynchronize(s[r]);   // `rows` may be pageable and go away after the call
+        } else if (nn[r] > 0) {
+            embed_rows(em.w, em.scale, em.rows, k.io + o[r], nn[r], E, g_.rms_eps, k.x, s[r]);
+        }
         send(r, TpPrompt::kIn, nn[r], [&](void* act, float* gs) {
             fp4d::rms_norm_quantize(k.x, m_.layer(0, r).attn_norm, g_.rms_eps, nn[r], E, act, gs, nullptr, s[r]);
         });

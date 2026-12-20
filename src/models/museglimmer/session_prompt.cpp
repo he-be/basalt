@@ -108,6 +108,7 @@ model::Result Session::lend_encoder() {
 }
 
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    const core::OnDevice on(m_.device());   // [tensor] the encoder runs on rank 0
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     std::string err;
     if (!m_.encoder().encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "museglimmer: " + err};
@@ -120,6 +121,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
                                     const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                     model::ImageGrid& grid, std::vector<double>& times) {
+    const core::OnDevice on(m_.device());
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     vision::ImageEncoder& enc = m_.encoder();
     const vision::Geometry& vg = enc.geometry();
@@ -149,7 +151,6 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
                                           const model::PrefillCallbacks&) {
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
-    if (m_.tensor()) return {model::Status::NotImplemented, "museglimmer: gpu-mode tensor reads no pictures yet"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
@@ -162,6 +163,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            else if (m_.tensor()) tp_prompt(nullptr, n, at, rows + (size_t) t0 * E);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};

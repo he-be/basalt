@@ -282,7 +282,8 @@ private:
     bool tp_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
     void tp_body(int rank, int rows, int head, int64_t full_keys, float* logits);
     bool tp_sync() const;
-    void tp_prompt(const int32_t* tokens, int n, int64_t pos0);
+    /// `rows` (host fp32 [n][n_embd], or null): a picture's rows in place of the tokens' embeddings
+    void tp_prompt(const int32_t* tokens, int n, int64_t pos0, const float* rows = nullptr);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);

@@ -106,7 +106,7 @@ uint64_t tensor_card_bytes(const Geometry& g) {
     };
     Shared s;
     lay_shared(s, g, kRows, false, count, true, false);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g));
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, false));
 }
 
 uint64_t tensor_link_bytes(const Geometry& g) {
