@@ -94,11 +94,27 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 rows = d.tmp;
             }
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
-            const Mat& hm = m_.head();
+            const int64_t Vr = g_.vocab_rows();
+            TpRun* tp = m_.tensor() && sh_->tp && sh_->tp->p2p ? sh_->tp.get() : nullptr;
+            if (tp) {   // [tensor] rank 1's head rows of the drafts straight into rank 0's, beside rank 0's own
+                cudaEventRecord(tp->ev_dact, s);
+                const core::OnDevice on1(tp->dev[1]);
+                bk::PdlScope plain(false);
+                cudaStreamWaitEvent(tp->stream1, tp->ev_dact, 0);
+                cudaMemcpyPeerAsync(tp->sh1->act, tp->dev[1], d.act, tp->dev[0], (size_t) Rh * E * 2, tp->stream1);   // its rows ([rows][E] bf16)
+                const Mat& h1 = m_.head(1);
+                wg::Call c1;
+                c1.fmt = wg::Format::Nvfp4;
+                c1.K = E;
+                c1.m[0] = {h1.w, h1.rows, h1.scale, d.hraw + m_.head_split(), Vr};
+                wg::gemm(c1, tp->sh1->act, Rh, tp->sh1->ws, tp->stream1);
+                cudaEventRecord(tp->ev_dhead, tp->stream1);
+            }
+            const Mat& hm = tp ? m_.head(0) : m_.draft_head();
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
-            c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
+            c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, Vr};
             wg::gemm(c, d.act, Rh, sh.ws, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
@@ -109,6 +125,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, d.act, Rh, sh.ws, s);
+            if (tp) cudaStreamWaitEvent(s, tp->ev_dhead, 0);   // (after the PDL chain: the logprobs read rank 1's rows)
         }
         for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
             Session& x = *ss[act[a0 + (size_t) k]];
@@ -118,7 +135,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
                 // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
                 // path on the tree's stream (a batch window takes the path)
-                bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+                bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, g_.vocab_rows());
                 cudaEventRecord(ds.tree_go, s);
                 cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
@@ -131,8 +148,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaStreamWaitEvent(s, ds.tree_done, 0);
             } else {
                 // spec::dflash2::draft_path's two steps, the logprobs over the head's rows in place
-                bk::row_logprobs(d.hraw + (size_t) row * m_.head().rows, kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
-                                 d.lp_scratch, s, m_.head().rows);
+                bk::row_logprobs(d.hraw + (size_t) row * g_.vocab_rows(), kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, g_.vocab_rows());
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                    ds.anchor, kd[k], ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             }

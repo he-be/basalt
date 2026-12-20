@@ -246,13 +246,14 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
         }
 }
 
-__global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int64_t n, float mult, float cap, float* __restrict__ out) {
+__global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int64_t n, float mult, float cap, float* __restrict__ out,
+                               int64_t ld_out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int r = blockIdx.y;
     const float inv = 1.0f / cap;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        out[r * n + i] = cap * tanhf(in[r * ld_in + i] * mult * inv);
+        out[r * ld_out + i] = cap * tanhf(in[r * ld_in + i] * mult * inv);
 }
 
 }  // namespace
@@ -292,9 +293,10 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     check("ffn_end");
 }
 
-void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream) {
+void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream, int64_t ld_out) {
     if (rows <= 0) return;
-    bk::launch_pdl(softcap_kernel, dim3(64, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, in, ld_in, n, mult, cap, out);
+    bk::launch_pdl(softcap_kernel, dim3(64, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, in, ld_in, n, mult, cap, out,
+                   ld_out < 0 ? n : ld_out);
     check("softcap_rows");
 }
 

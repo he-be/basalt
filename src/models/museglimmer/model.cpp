@@ -85,9 +85,8 @@ void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk
     }
 }
 
-core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran, int l0, int l1,
+core::KvFloorShape kv_floor_shape(const Geometry& g, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran, int l0, int l1,
                                   bool main) {
-    const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
     pool_cells(g, kv, full, ring, ring_cap, l0, l1);
@@ -276,6 +275,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         split_vision_ = vision_room(pack_, req.vision);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
     }
+    tp_ = req.gpus.mode == program::GpuMode::Tensor;
+    if (tp_) {   // [tensor] two ranks, each a shard of every layer (tensor_load.cpp)
+        if (req.gpus.cards.size() != 2) return {model::Status::Error, "museglimmer: gpu-mode tensor runs on two cards"};
+        if (req.sessions > 1) return {model::Status::Error, "museglimmer: gpu-mode tensor runs one slot (--slots 1)"};
+        if (req.vision) return {model::Status::Error, "museglimmer: gpu-mode tensor does not read pictures yet"};
+        cut_.devices = {req.gpus.cards[0].device, req.gpus.cards[1].device};
+        device_ = cut_.devices[0];
+    }
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -288,6 +295,16 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
+    if (tp_) {
+        if (want < 1024 || (g.context_length > 0 && want > g.context_length))
+            return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+        if (!tp_load(reads, file, err)) return fail(err);
+        load_dev_ = device_;
+        if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+        pools_.clear();
+        for (int c = 0; c < 2; ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
+        return tp_fit(want);
+    }
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -379,7 +396,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran);
+    floor_shape_ = kv_floor_shape(pack_.geo, kv_, want, (int) n_sess, has_drafter(), gran);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
@@ -397,7 +414,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    const int cards = cut_.cards();
+    const int cards = pool_cards();
     clear_streams_.assign((size_t) cards, nullptr);
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(device_of(c));
@@ -456,11 +473,11 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
 }
 
 uint64_t MuseGlimmerModel::position_bytes(int card) const {
-    const Geometry& g = pack_.geo;
+    const Geometry& g = rank_geo();
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
-    return n;
+        if (!g.swa[(size_t) l] && (card < 0 || tp_ || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
+    return tp_ && card < 0 ? 2 * n : n;
 }
 
 uint64_t MuseGlimmerModel::pool_room(int card) const {
@@ -540,7 +557,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape = kv_floor_shape(pack.geo, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {

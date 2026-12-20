@@ -138,7 +138,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
         uint64_t taken = 0;
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, want, kv_, n_sess) : later_card_bytes(g, n_sess));
-        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
+        core::KvFloorShape shape = kv_floor_shape(pack_.geo, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess) + kSessionOwn : later_card_bytes(g, n_sess) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;

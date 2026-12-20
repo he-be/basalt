@@ -42,6 +42,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    if (m_.tensor()) return tp_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -67,10 +68,10 @@ bool Session::check(std::string& err) {
 }
 
 // The caches of layer l for the rows of the call: the batch window's segments, or this session's own.
-KvSegs Session::kv_segs(int l) const {
+KvSegs Session::kv_segs(int l, int rank) const {
     KvSegs s;
     if (!view_) {
-        s.c[0] = caches_[(size_t) l];
+        s.c[0] = rank ? caches1_[(size_t) l] : caches_[(size_t) l];
         return s;
     }
     s.at = view_->w.device_segs();
@@ -135,12 +136,15 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
+void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree, int rank) {
     const int E = g_.n_embd;
-    const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
+    // [tensor] a rank's heads and MLP half: its own shapes, its partial sums all-reduced after the output and down products
+    const Geometry& rg = m_.rank_geo();
+    const int64_t qd = (int64_t) rg.n_head * rg.hd, kd = (int64_t) rg.n_kv * rg.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    const tp::Link* link = m_.tensor() ? &sh_->tp->link[rank] : nullptr;
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
-        const LayerWeights& w = m_.layer(l);
+        const LayerWeights& w = m_.layer(l, rank);
         const LayerShape& s = w.sh;
         product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
@@ -150,7 +154,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.sh = s;
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
-        p.kv = kv_segs(l);
+        p.kv = kv_segs(l, rank);
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
@@ -163,6 +167,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.tree = p.tree;
         attn_rows(a, qd, rows, st);
         product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (link) tp::allreduce(x.tmp, (int64_t) rows * E, *link, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
@@ -170,23 +175,24 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, w.gate.rows};
+            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, w.up.rows};
             c.n = 2;
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
             wg::gemm(c, x.act, rows, x.ws, st);
         }
         product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        if (link) tp::allreduce(x.mlp, (int64_t) rows * E, *link, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            fe.next_w = m_.layer(l + 1, rank).attn_norm, fe.act = x.act;
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            fe.next_w = m_.output_norm(rank), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, st);
-        for (int j = 0; j < kTaps; ++j) {
+        for (int j = 0; j < kTaps && rank == 0; ++j) {   // [tensor] the drafter on rank 0 (the residual is the same on both)
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]

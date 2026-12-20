@@ -794,6 +794,20 @@ void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t
     ck(cudaGetLastError(), "rms_norm_quantize_static");
 }
 
+void quantize_amax_f32(const float* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
+        basalt::log::error("basalt", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
+        std::exit(1);
+    }
+    uint8_t* codes = (uint8_t*) act;
+    uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
+    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    quantize_kernel<false, true, float><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
+                                                                                 static_cast<float*>(nullptr), rowmax);
+    ck(cudaGetLastError(), "quantize_amax_f32");
+}
+
 void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs,
                    void* stream) {
     if (rows <= 0) return;
