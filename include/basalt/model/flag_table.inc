@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 da11142b859e9d75683a1a8eb5c45a571f47dd278535e9b31d0f6aa6b83672ee
+// table sha256 907af8b5e6f77d13105ee09d17c4caa04f0052f05ffa11835804a473875d97b7
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -44,7 +44,7 @@ BASALT_FLAG(diag_main_card_bits, "--diag-main-card-bits", Switch, false, false, 
 BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(diag_teacher, "--diag-teacher", Switch, false, false, 0x112, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_teacher, "--diag-teacher", Switch, false, false, 0x512, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_frozen, "--diag-tier-frozen", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_ram, "--diag-tier-ram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_vram, "--diag-tier-vram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -133,7 +133,7 @@ BASALT_FLAG(shared_expert_arena, "--shared-expert-arena", String, false, false, 
 BASALT_FLAG(short_read, "--short-read", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(spec, "--spec", Int, false, false, 0x7ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(spec_corrupt, "--spec-corrupt", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(spec_oracle, "--spec-oracle", String, false, false, 0x113, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(spec_oracle, "--spec-oracle", String, false, false, 0x513, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stage_timing, "--stage-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stall_seconds, "--stall-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(stats, "--stats", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
