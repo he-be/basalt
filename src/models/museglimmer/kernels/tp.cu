@@ -1,6 +1,7 @@
 // src/models/museglimmer/kernels/tp.cu - see basalt/models/museglimmer/tp.hpp.
 #include "basalt/models/museglimmer/tp.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
@@ -141,6 +142,44 @@ __global__ void max_into_kernel(float* __restrict__ a, const float* __restrict__
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) a[i] = fmaxf(a[i], b[i]);
 }
 
+// [ablation] a block a row: the row's dot with v, then the row less s times it along v (and the norm after it)
+template <int kT>
+__device__ float block_sum_f(float v) {
+    __shared__ float part[kT / 32];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.f;
+#pragma unroll
+    for (int i = 0; i < kT / 32; ++i) t += part[i];
+    __syncthreads();
+    return t;
+}
+
+__global__ void __launch_bounds__(256) project_kernel(float* __restrict__ y, int width, const float* __restrict__ v, float s,
+                                                      const float* __restrict__ next_w, float eps, uint16_t* __restrict__ act,
+                                                      float* __restrict__ xn) {
+    bk::pdl_wait();
+    float* row = y + (size_t) blockIdx.x * width;
+    float d = 0.f;
+    for (int i = threadIdx.x; i < width; i += 256) d += row[i] * v[i];
+    const float k = s * block_sum_f<256>(d);
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += 256) {
+        const float x = row[i] - k * v[i];
+        row[i] = x;
+        ss += x * x;
+    }
+    if (!next_w) return;
+    const float in = 1.0f / sqrtf(block_sum_f<256>(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += 256) {
+        const float o = row[i] * in * next_w[i];
+        if (act) act[(size_t) blockIdx.x * width + i] = bk::bf16_from_f32(o);
+        if (xn) xn[(size_t) blockIdx.x * width + i] = o;
+    }
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer tp ") + what + ": " + cudaGetErrorString(e));
@@ -182,6 +221,21 @@ void max_into(float* a, const float* b, int64_t n, void* stream) {
     bk::launch_pdl(max_into_kernel, dim3((unsigned) std::min<int64_t>((n + kThreads - 1) / kThreads, 64)), dim3(kThreads), 0,
                    (cudaStream_t) stream, a, b, n);
     check("max_into");
+}
+
+void project_rows(float* y, int rows, int width, const float* v, float s, void* stream) {
+    if (rows <= 0 || !v) return;
+    bk::launch_pdl(project_kernel, dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream, y, width, v, s, (const float*) nullptr, 0.f,
+                   (uint16_t*) nullptr, (float*) nullptr);
+    check("project_rows");
+}
+
+void project_norm_rows(float* x, int rows, int width, const float* v, float s, const float* next_w, float eps, void* act, float* xn,
+                       void* stream) {
+    if (rows <= 0 || !v) return;
+    bk::launch_pdl(project_kernel, dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, width, v, s, next_w, eps,
+                   (uint16_t*) act, xn);
+    check("project_norm_rows");
 }
 
 void signal(const Link& l, int ch, void* stream) {

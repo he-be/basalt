@@ -20,6 +20,7 @@
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <cmath>
@@ -283,6 +284,60 @@ bool MuseGlimmerModel::stage_vision(std::string& err) {
     return true;
 }
 
+// [ablation] BASALT_GLIMMER_ABLATE=FILE: "GLAB0001", int32 width, int32 layers, then for each kind (residual after the
+// layer, attention output, MLP output) and layer a float scale and, when it is not 0, `width` floats of a unit direction.
+// Every card holds every direction (3 x layers x width floats, about 4 MB).
+bool MuseGlimmerModel::load_ablation(std::string& err) {
+    const char* path = std::getenv("BASALT_GLIMMER_ABLATE");
+    if (!path || !*path) return true;
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        err = std::string("BASALT_GLIMMER_ABLATE: cannot open ") + path;
+        return false;
+    }
+    char magic[8] = {};
+    int32_t E = 0, L = 0;
+    const Geometry& g = pack_.geo;
+    bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "GLAB0001", 8) == 0 && std::fread(&E, 4, 1, f) == 1 &&
+              std::fread(&L, 4, 1, f) == 1 && E == g.n_embd && L == g.n_layers;
+    std::vector<float> host((size_t) 3 * L * E, 0.f);
+    abl_s_.assign((size_t) 3 * L, 0.f);
+    int n = 0;
+    for (int i = 0; ok && i < 3 * L; ++i) {
+        ok = std::fread(&abl_s_[(size_t) i], 4, 1, f) == 1;
+        if (ok && abl_s_[(size_t) i] != 0.f) {
+            ok = std::fread(host.data() + (size_t) i * E, 4, (size_t) E, f) == (size_t) E;
+            ++n;
+        }
+    }
+    std::fclose(f);
+    if (!ok) {
+        err = std::string("BASALT_GLIMMER_ABLATE: ") + path + " is not a direction file for this model (" + std::to_string(g.n_embd) +
+              " wide, " + std::to_string(g.n_layers) + " layers)";
+        return false;
+    }
+    abl_dev_.clear();
+    const int saved = load_dev_;
+    for (int c = 0; c < (int) cut_.devices.size(); ++c) {   // every card: a split's cards or a tensor's ranks
+        load_dev_ = cut_.devices[(size_t) c];
+        float* d = (float*) device_buf(host.size() * 4);
+        if (!d || core::device_copy(d, host.data(), host.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "BASALT_GLIMMER_ABLATE: out of device memory";
+            return false;
+        }
+        std::vector<float*> v((size_t) 3 * L, nullptr);
+        for (int i = 0; i < 3 * L; ++i)
+            if (abl_s_[(size_t) i] != 0.f) v[(size_t) i] = d + (size_t) i * E;
+        abl_dev_.push_back(std::move(v));
+    }
+    load_dev_ = saved;
+    basalt::log::info("basalt museglimmer", "ablation: %d directions from %s projected out (residual %d, attention %d, MLP %d layers)", n,
+                      path, (int) std::count_if(abl_s_.begin(), abl_s_.begin() + L, [](float x) { return x != 0.f; }),
+                      (int) std::count_if(abl_s_.begin() + L, abl_s_.begin() + 2 * L, [](float x) { return x != 0.f; }),
+                      (int) std::count_if(abl_s_.begin() + 2 * L, abl_s_.end(), [](float x) { return x != 0.f; }));
+    return true;
+}
+
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
@@ -333,6 +388,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!stage_vision(err)) return fail(err);
             vision_extra = vision_room(pack_, true);
         }
+        if (!load_ablation(err)) return fail(err);
         pools_.clear();
         for (int c = 0; c < 2; ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
         return tp_fit(want, vision_extra);
@@ -396,6 +452,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         vision_extra = vision_room(pack_, true);
     }
 
+    if (!load_ablation(err)) return fail(err);
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));

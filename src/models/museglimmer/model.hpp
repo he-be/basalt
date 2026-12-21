@@ -125,6 +125,13 @@ public:
     uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
+    /// [ablation] BASALT_GLIMMER_ABLATE=FILE (tools/museglimmer/ablation.py writes it): a unit direction projected out at
+    /// layer l, kind 0 of the residual after the layer, 1 of the attention's output and 2 of the MLP's (each before its
+    /// post norm), on card `card`; null where the file names none.
+    const float* ablate(int kind, int l, int card) const {
+        return abl_dev_.empty() ? nullptr : abl_dev_[(size_t) card][(size_t) (kind * geo().n_layers + l)];
+    }
+    float ablate_scale(int kind, int l) const { return abl_s_[(size_t) (kind * geo().n_layers + l)]; }
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
@@ -144,6 +151,7 @@ private:
     model::Result split_pools();
     // [tensor] tensor_load.cpp
     bool tp_load(core::LoadPlan& reads, int file, std::string& err);
+    bool load_ablation(std::string& err);
     bool tp_mat_rows(const std::string& name, int64_t full_rows, int64_t K, const std::vector<std::pair<int64_t, int64_t>>& blocks,
                      core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool tp_mat_cols(const std::string& name, int64_t rows, int64_t K, Mat& m0, Mat& m1, Mat* x0, Mat* x1, core::LoadPlan& reads, int file,
@@ -157,6 +165,8 @@ private:
     float* output_norm1_ = nullptr;
     int64_t tp_v0_ = 0;
     uint64_t tp_bytes_[2] = {0, 0};
+    std::vector<float> abl_s_;                     // [ablation] [kind][layer] scale (0: none)
+    std::vector<std::vector<float*>> abl_dev_;     // [card][kind][layer]
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
