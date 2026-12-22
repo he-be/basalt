@@ -43,6 +43,12 @@ void add_bf16(float* y, const uint16_t* b, int64_t n, void* stream);
 void row_amax(const float* x, int64_t rows, int64_t cols, int64_t ld, float* out, void* stream);
 /// a[i] = max(a[i], b[i]), n floats.
 void max_into(float* a, const float* b, int64_t n, void* stream);
+/// [ablation] y[r] -= s (y[r] . v) v for `rows` rows of `width` floats (v unit, fp32 on this card).
+void project_rows(float* y, int rows, int width, const float* v, float s, void* stream);
+/// [ablation] The residual x[r] -= s (x[r] . v) v, then its RMS norm times `next_w` into `act` (bf16) and/or `xn` (fp32), as
+/// ffn_end writes the next layer's input after it.
+void project_norm_rows(float* x, int rows, int width, const float* v, float s, const float* next_w, float eps, void* act, float* xn,
+                       void* stream);
 /// Raise the peer's channel `ch` (after everything before it on the stream).
 void signal(const Link& l, int ch, void* stream);
 /// Wait for this rank's channel `ch` (the peer's matching signal).

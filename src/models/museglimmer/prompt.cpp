@@ -1,6 +1,8 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/models/museglimmer/tp.hpp"
+
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -279,22 +281,28 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
+        const int ac = m.card_of(l);   // [ablation]
+        if (const float* av = m.ablate(1, l, ac)) tp::project_rows(tmp_, rows, E, av, m.ablate_scale(1, l), st);
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
+            // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
+            // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
             fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
             fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
             fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
+        if (const float* mv = m.ablate(2, l, ac)) tp::project_rows(mlp_, rows, E, mv, m.ablate_scale(2, l), st);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = (l + 1 < g.n_layers) && (m.layer(l + 1).stq_qgkv.blob != nullptr);
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
+        if (const float* rv = m.ablate(0, l, ac)) tp::project_rows(x_, rows, E, rv, m.ablate_scale(0, l), st);
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);

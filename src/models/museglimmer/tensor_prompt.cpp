@@ -299,6 +299,7 @@ void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0, const float*
             const LayerWeights& w = m_.layer(l, r);
             recv(r, TpPrompt::kAtt);
             if (nn[r] > 0) fp4d::product(w.o_x.w, w.o_x.scale, E, qd, rin(r, TpPrompt::kAtt), rgs(r, TpPrompt::kAtt), nn[r], k.tmp, E, true, s[r]);
+            if (const float* av = m_.ablate(1, l, r)) tp::project_rows(k.tmp, nn[r], E, av, m_.ablate_scale(1, l), s[r]);   // [ablation]
             used(r, TpPrompt::kAtt);
             if (r == 1) cudaStreamWaitEvent(s[r], k.tap_sent, 0);   // a tap's copy of the residual has left
             if (nn[r] > 0) add_norm(k.x, k.tmp, w.post_attn, g_.post_eps, nn[r], E, s[r]);
@@ -329,11 +330,13 @@ void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0, const float*
             const LayerWeights& w = m_.layer(l, r);
             recv(r, TpPrompt::kSw);
             if (nn[r] > 0) fp4d::product(w.down_x.w, w.down_x.scale, E, F, rin(r, TpPrompt::kSw), rgs(r, TpPrompt::kSw), nn[r], k.tmp, E, true, s[r]);
+            if (const float* mv = m_.ablate(2, l, r)) tp::project_rows(k.tmp, nn[r], E, mv, m_.ablate_scale(2, l), s[r]);   // [ablation]
             used(r, TpPrompt::kSw);
             if (nn[r] > 0) {
                 FfnEnd fe;
                 fe.x = k.x, fe.mlp = k.tmp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
                 ffn_end(fe, nn[r], E, s[r]);
+                if (const float* rv = m_.ablate(0, l, r)) tp::project_rows(k.x, nn[r], E, rv, m_.ablate_scale(0, l), s[r]);   // [ablation]
             }
         }
         ++cnt[TpPrompt::kSw];

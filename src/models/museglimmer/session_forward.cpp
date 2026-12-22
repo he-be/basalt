@@ -178,6 +178,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         if (link) tp::allreduce(x.tmp, (int64_t) rows * E, *link, st);
+        const int ac = m_.tensor() ? rank : m_.card_of(l);   // [ablation] the card this layer runs on
+        tp::project_rows(x.tmp, rows, E, m_.ablate(1, l, ac), m_.ablate(1, l, ac) ? m_.ablate_scale(1, l) : 0.f, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
@@ -202,6 +204,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
         if (link) tp::allreduce(x.mlp, (int64_t) rows * E, *link, st);
+        tp::project_rows(x.mlp, rows, E, m_.ablate(2, l, ac), m_.ablate(2, l, ac) ? m_.ablate_scale(2, l) : 0.f, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -209,7 +212,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         } else {
             fe.next_w = m_.output_norm(rank), fe.xn = x.xn;
         }
-        ffn_end(fe, rows, E, st);
+        if (const float* rv = m_.ablate(0, l, ac)) {   // [ablation] the residual after the layer, then the next input
+            FfnEnd add = fe;
+            add.next_w = nullptr, add.act = nullptr, add.xn = nullptr;
+            ffn_end(add, rows, E, st);
+            tp::project_norm_rows(x.x, rows, E, rv, m_.ablate_scale(0, l), fe.next_w, g_.rms_eps, fe.act, fe.xn, st);
+        } else {
+            ffn_end(fe, rows, E, st);
+        }
         for (int j = 0; j < kTaps && rank == 0; ++j) {   // [tensor] the drafter on rank 0 (the residual is the same on both)
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
