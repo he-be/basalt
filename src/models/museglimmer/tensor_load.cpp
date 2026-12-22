@@ -242,7 +242,7 @@ model::Result MuseGlimmerModel::tp_fit(int64_t want, uint64_t vision_extra) {
         Pack tp_pack; tp_pack.geo = tp_geo_; tp_pack.has_stq = pack_.has_stq;
         core::KvFloorShape shape = kv_floor_shape(tp_pack, kv_, want, n_sess, has_drafter(), verify_rows(), gran, 0, -1, r == 0);
         shape.label = "CUDA" + std::to_string(device_of(r));
-        const uint64_t own = (r == 0 ? shared_bytes(tp_geo_, want, kv_, n_sess) + kSessionOwn + tensor_link_bytes(pack_.geo)
+        const uint64_t own = (r == 0 ? shared_bytes(tp_geo_, want, kv_, n_sess, has_drafter()) + kSessionOwn + tensor_link_bytes(pack_.geo)
                                      : tensor_card_bytes(tp_geo_) + kCardSlack + kSessionGraphs) +
                              tensor_prompt_bytes(tp_geo_, r == 0 && has_drafter());
         const uint64_t need = own + spare + shape.plan.conv(want);

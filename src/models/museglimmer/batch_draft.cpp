@@ -132,8 +132,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             DraftState& ds = *ss[act[a0 + (size_t) k]]->ds_;
             const int64_t row = h0[k];
             const int depth = h0[k + 1] - h0[k];
-            bk::row_logprobs(sh.hraw + (size_t) row * (tp ? Vr : m_.head().rows), depth, (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, tp ? Vr : m_.head().rows);
+            bk::row_logprobs(sh.hraw + (size_t) row * (m_.tensor() ? g_.vocab_rows() : m_.head().rows), depth, (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
+                             d.lp_scratch, s, m_.tensor() ? g_.vocab_rows() : m_.head().rows);
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
