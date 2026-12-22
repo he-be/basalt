@@ -49,7 +49,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a]]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
-    const bool tree = count == 1 && !m_.cut().split();
+    // [tensor] a lone block of a tensor rank drafts a path, not a tree: the tree's nodes are all marked with the
+    // chance 2.0, so the policy cannot price them, and a tensor window takes every node (16 rows) whatever the
+    // drafts' chances. A path's chances are real, so DraftPolicy::window picks the window from them, as a batch
+    // round's does; a lone block on one card keeps its tree.
+    const bool tree = count == 1 && !m_.cut().split() && !m_.tensor();
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;

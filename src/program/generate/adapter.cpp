@@ -22,6 +22,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/spec/draft_policy.hpp"
 #include "basalt/protocol.hpp"
 #include <cuda_runtime.h>
 #include <chrono>
@@ -265,6 +266,11 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     const bool logits_only = g_diag_logits && max_rows > 1;
     if (logits_only) basalt::log::info("basalt generate", "--diag-logits: no drafting, one row per window");
     const int cap = logits_only ? 1 : max_rows;
+    // The window a draft's chances earn (as serve's policy picks it): a fixed window verifies every draft the
+    // drafter made, 16 rows for 2.9 tokens on ordinary text. The policy prices each size from the rounds it has
+    // measured and takes the size with the most expected tokens per millisecond; the verify is exact, so only
+    // the speed is at stake. (A lone tensor block drafts a path, batch_draft.cpp, so its chances are real.)
+    basalt::spec::DraftPolicy policy(cap, 0.03, true, 0.0);
     std::vector<int32_t> window((size_t) cap), rows((size_t) cap), drafts((size_t) cap);
     std::vector<float> conf((size_t) cap);
     std::vector<float> diag_rows;
@@ -286,6 +292,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     while (!stop && made < max_new) {
         const auto w0 = Clock::now();
         int n_draft = 0;
+        bool dres_ok = false;
         if (!oracle.empty()) {
             while (n_draft < cap - 1 && made + n_draft < (int64_t) oracle.size()) {
                 drafts[(size_t) n_draft] = (int32_t) oracle[(size_t) (made + n_draft)];
@@ -293,7 +300,8 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             }
         } else if (cap > 1) {
             basalt::model::Result dres = sess->draft_begin(next, pos, cap - 1);
-            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});   // a fixed window verifies every draft
+            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});   // a path of drafts, with their chances
+            dres_ok = dres.ok();
             if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
                 if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
                     std::fprintf(f, "D %lld %d", (long long) pos, next);
@@ -307,9 +315,14 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
                 return 1;
             }
         }
-        const int T = 1 + n_draft;
+        // the drafts the policy keeps: the window with the most expected tokens per millisecond at the
+        // chances the drafter stated (a path's, so every chance is real); the rest stay unmade
+        int T = 1 + n_draft;
+        if (oracle.empty() && n_draft > 0 && dres_ok) {
+            T = std::clamp(policy.window(conf.data(), n_draft), 1, 1 + n_draft);
+        }
         window[0] = next;
-        std::copy(drafts.begin(), drafts.begin() + n_draft, window.begin() + 1);
+        std::copy(drafts.begin(), drafts.begin() + (T - 1), window.begin() + 1);
         const auto w1 = Clock::now();
         basalt::model::DecodeRequest dr;
         dr.tokens = window.data();
@@ -341,6 +354,8 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         ++windows;
         offered += T - 1;
         accepted += a;
+        if (oracle.empty() && dres_ok && T > 1)   // the round that priced this window, draft and verify
+            policy.observe_window(conf.data(), T, a, std::chrono::duration<double, std::milli>(w2 - w0).count());
         for (int k = 0; k < T - 1; ++k) {
             ++offered_at[(size_t) k];
             accepted_at[(size_t) k] += k < a;
