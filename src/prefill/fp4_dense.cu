@@ -807,7 +807,10 @@ void quantize_amax_f32(const float* x, const float* rowmax, int64_t rows, int64_
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    // The AMAX kernel runs kAmaxThreads a row, so a block holds 256 / kAmaxThreads rows, not 8: the same
+    // per_block grid as quantize_amax below (the old /8 grid left every row past the first 64 unquantized).
+    constexpr int per_block = 256 / kAmaxThreads;
+    const unsigned grid = (unsigned) ((padded(rows) + per_block - 1) / per_block);
     quantize_kernel<false, true, float><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
                                                                                  static_cast<float*>(nullptr), rowmax);
     ck(cudaGetLastError(), "quantize_amax_f32");
