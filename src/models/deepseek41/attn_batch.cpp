@@ -152,6 +152,12 @@ public:
         return true;
     }
 
+    void candidates(int32_t*& cand, int32_t*& cand_n, int32_t*& sel) override {
+        cand = cand_;
+        cand_n = cand_n_;
+        sel = ids_;
+    }
+
 private:
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {

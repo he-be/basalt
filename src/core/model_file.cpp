@@ -341,7 +341,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     if (!read_head(path, actual, head)) { err = "cannot read the header of " + path; return false; }
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
-    if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {
+    if (std::memcmp(h.magic, kModelMagic, 8) != 0 && std::memcmp(h.magic, kModelMagicXolotl, 8) != 0) {
         err = path + ": not a .basalt model file (bad magic)";
         return false;
     }
@@ -391,7 +391,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
             if (have < kHeaderBytes || !read_head(pp, have, ph)) { err = pn + ": not this pack"; return false; }
             FileHeader x;
             std::memcpy(&x, ph.data(), sizeof x);
-            if (std::memcmp(x.magic, kModelMagic, sizeof kModelMagic) != 0 || x.version != kModelVersion ||
+            if ((std::memcmp(x.magic, kModelMagic, 8) != 0 && std::memcmp(x.magic, kModelMagicXolotl, 8) != 0) || x.version != kModelVersion ||
                 x.part != i || x.extra_parts != h.extra_parts || std::memcmp(x.pack_id, h.pack_id, 32) != 0 ||
                 std::memcmp(pe.pack_id, h.pack_id, 32) != 0 || x.file_bytes != pe.bytes) {
                 err = pn + ": not this pack";

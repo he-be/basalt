@@ -306,8 +306,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         EngramInfo& e = p.engram;
         const Json* sec_j = ej->get("section");
         const std::string sec_name = sec_j && sec_j->is_string() ? sec_j->s : "engram";
-        const core::ModelFile::Section* sec = p.file.find(sec_name);
-        if (!sec) {
+        const Json* files = ej->get("files");   // the tables stay in files of their own: only the machine that runs the Engram layers opens them
+        e.outside = files && files->is_array() && !files->items.empty();
+        const core::ModelFile::Section* sec = e.outside ? nullptr : p.file.find(sec_name);
+        if (!sec && !e.outside) {
             err = path + ": meta.engram names a missing section";
             return false;
         }
@@ -318,8 +320,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.engram is missing rows, row_bytes or row_values";
             return false;
         }
-        e.path = sec->path;
-        e.file_offset = sec->offset;
+        if (sec) {
+            e.path = sec->path;
+            e.file_offset = sec->offset;
+        }
         e.rows = rows_j->u64();
         const uint64_t row_bytes_u = rb_j->u64();
         const uint64_t row_values_u = rv_j->u64();
@@ -336,7 +340,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;
-        if (e.rows > sec->bytes / (uint64_t) e.row_bytes) {
+        if (sec && e.rows > sec->bytes / (uint64_t) e.row_bytes) {
             err = path + ": meta.engram rows exceed its section size";
             return false;
         }

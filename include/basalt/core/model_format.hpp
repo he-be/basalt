@@ -45,6 +45,7 @@
 namespace basalt::core {
 
 constexpr char kModelMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'M', 'F'};
+constexpr char kModelMagicXolotl[8] = {'X', 'O', 'L', 'O', 'T', 'L', 'M', 'F'};   ///< read too: the same layout under another name
 constexpr uint32_t kModelVersion = 3;         ///< what a writer writes, one file or parts
 constexpr uint32_t kModelVersionV2 = 2;       ///< read too: a pack of one file, never parts
 constexpr uint64_t kSectionAlign = 2ull << 20;

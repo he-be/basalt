@@ -61,6 +61,7 @@ struct ExpertLayer {
 
 struct EngramInfo {
     bool present = false;
+    bool outside = false;          ///< the tables are in files of their own (meta.engram.files): `path` is empty
     std::string path;              ///< the part file that holds the table
     uint64_t file_offset = 0;      ///< offset of row 0 in `path`
     uint64_t rows = 0;

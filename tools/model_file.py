@@ -25,6 +25,7 @@ import os
 import struct
 
 MAGIC = b"BASALTMF"
+MAGICS = (MAGIC, b"XOLOTLMF")                 # read too: the same layout under another name
 VERSION = 3                                    # what a writer writes for a pack in parts
 LEGACY_VERSION = 2                             # what a writer writes for a pack of one file
 MIGRATION = "tools/migrations/basalt_v1_to_v2.py"
@@ -292,7 +293,7 @@ def undo_append(path: str, undo_dir: str) -> None:
     if len(head) != HEADER_BYTES:
         raise ValueError(f"{undo_dir}: not what append_section kept")
     magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
+    if magic not in MAGICS or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
         raise ValueError(f"{undo_dir}: not what append_section kept")
     old_sections: dict[str, tuple[int, int, bytes]] = {}
     for i in range(n):
@@ -338,7 +339,7 @@ class ModelFile:
         label = os.path.basename(path)
         head = _read_head(path)
         magic, version, n, file_bytes, part, extra, _, pack_id = HEADER.unpack_from(head, 0)
-        if magic != MAGIC:
+        if magic not in MAGICS:
             raise ValueError(f"{path}: not a .basalt model file")
         if version not in versions:
             hint = f"; upgrade it with {MIGRATION}" if version < LEGACY_VERSION else ""
@@ -363,7 +364,7 @@ class ModelFile:
             if os.path.getsize(where) < HEADER_BYTES:
                 raise ValueError(f"{name}: not this pack")
             h = HEADER.unpack_from(_read_head(where), 0)
-            if h[0] != MAGIC or h[1] != VERSION or h[4] != i or h[5] != extra or h[7] != pack_id or pid != pack_id \
+            if h[0] not in MAGICS or h[1] != VERSION or h[4] != i or h[5] != extra or h[7] != pack_id or pid != pack_id \
                     or h[3] != size:
                 raise ValueError(f"{name}: not this pack")
             if os.path.getsize(where) < size:
@@ -616,7 +617,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     journal = os.path.join(folder, stem + ".split")
     head = _read_head(path)
     magic, version, n, file_bytes, part, extra, _, _pid = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or part != 0:
+    if magic not in MAGICS or version not in (LEGACY_VERSION, VERSION) or part != 0:
         raise ValueError(f"{path}: not part 1 of a version {VERSION} pack")
     entries = []
     for i in range(n):
