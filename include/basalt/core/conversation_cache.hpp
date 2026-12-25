@@ -497,6 +497,8 @@ public:
         return held < budget_ ? budget_ - held : 0;
     }
     size_t size() const { return entries_.size(); }
+    /// A parked conversation, left where it is (take() moves it out).
+    const SavedConversation& at(size_t index) const { return entries_.at(index); }
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
