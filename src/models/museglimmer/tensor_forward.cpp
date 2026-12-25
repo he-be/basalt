@@ -1,8 +1,8 @@
 // src/models/museglimmer/tensor_forward.cpp - gpu-mode tensor's run over the two ranks (TpRun, session_internal.hpp): rank
 // 1's scratch and the exchange, a window's two graphs.
 //
-// A window runs one graph a rank, both launched before either is waited on: each rank embeds the window's rows (the
-// embedding is whole on both), runs its shard of every layer with the all-reduces between them (tp.hpp), and its rows of
+// A window runs one graph a rank, both launched before either is waited on: each rank embeds the window's rows (from
+// the one table in page-locked RAM), runs its shard of every layer with the all-reduces between them (tp.hpp), and its rows of
 // the head; rank 1 writes its softcapped logits into rank 0's receive buffer and raises a channel, rank 0 waits for it and
 // puts them beside its own in the session's logits, so the draws, log probabilities and every later reader see one
 // vocabulary as on one card.
@@ -17,7 +17,7 @@ namespace basalt::models::museglimmer {
 
 TpRun::~TpRun() {
     sync();
-    for (auto [e, d] : {std::pair{ev_dact, dev[0]}, std::pair{ev_dhead, dev[1]}})
+    for (auto [e, d] : {std::pair{ev_ctx, dev[0]}, std::pair{ev_dact, dev[1]}, std::pair{ev_dhead, dev[1]}})
         if (e) {
             const core::OnDevice on(d);
             cudaEventDestroy(e);
@@ -79,7 +79,7 @@ bool TpRun::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         sh1 = std::make_unique<Shared>();
-        if (!sh1->init(m, rows, false, err, true, false)) {
+        if (!sh1->init(m, rows, false, err)) {
             err = "CUDA" + std::to_string(dev[1]) + ": " + err;
             return false;
         }
@@ -89,10 +89,11 @@ bool TpRun::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         bool ok = true;
         {
             const core::OnDevice on(dev[0]);
-            ok = cudaEventCreateWithFlags(&ev_dact, cudaEventDisableTiming) == cudaSuccess;
+            ok = cudaEventCreateWithFlags(&ev_ctx, cudaEventDisableTiming) == cudaSuccess;
         }
         const core::OnDevice on(dev[1]);
-        if (!ok || cudaEventCreateWithFlags(&ev_dhead, cudaEventDisableTiming) != cudaSuccess) {
+        if (!ok || cudaEventCreateWithFlags(&ev_dact, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_dhead, cudaEventDisableTiming) != cudaSuccess) {
             cudaGetLastError();
             err = "cannot create the tensor link's events";
             return false;

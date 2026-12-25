@@ -59,10 +59,11 @@ __device__ __forceinline__ float e2m1(int c) {
 }
 
 // One row: its NVFP4 values (code x group scale x tensor scale) into shared memory, then the weightless norm.
+constexpr int kEmbWords = 5;   // a packed row's words a thread loads
 constexpr int kEmbHeld = 16;   // code bytes a thread holds: rows up to 2 * 16 * kThreads values
 __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restrict__ table, const float* __restrict__ scale,
                                                           int64_t n_rows, const int32_t* __restrict__ tokens, int width, float eps,
-                                                          bool norm, float* __restrict__ out) {
+                                                          bool norm, float* __restrict__ out, int64_t packed_row) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     extern __shared__ float row[];
@@ -74,6 +75,26 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
     // the thread's codes and their scales all loaded first (the row is cold: one wait, not one a step), then the values
     // and the sum in the loop's order
     uint8_t cv[kEmbHeld], sv[kEmbHeld];
+    if (n_rows == 0) {   // a table of packed rows, in the host's memory: whole 128-byte requests a warp, handed out through `row`
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(table + tok * packed_row);
+        uint32_t* raw = reinterpret_cast<uint32_t*>(row);
+        const int words = (width / 2 + width / 16) / 4;
+        uint32_t v[kEmbWords];
+#pragma unroll
+        for (int j = 0; j < kEmbWords; ++j)
+            if (threadIdx.x + j * kThreads < words) v[j] = src[threadIdx.x + j * kThreads];
+#pragma unroll
+        for (int j = 0; j < kEmbWords; ++j)
+            if (threadIdx.x + j * kThreads < words) raw[threadIdx.x + j * kThreads] = v[j];
+        __syncthreads();
+        const uint8_t* rb = reinterpret_cast<const uint8_t*>(raw);
+#pragma unroll
+        for (int j = 0; j < kEmbHeld; ++j) {
+            const int b = threadIdx.x + j * kThreads;
+            if (b < width / 2) cv[j] = rb[b], sv[j] = rb[width / 2 + b / 8];
+        }
+        __syncthreads();
+    } else
 #pragma unroll
     for (int j = 0; j < kEmbHeld; ++j) {
         const int b = threadIdx.x + j * kThreads;
@@ -266,7 +287,7 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
     const size_t smem = (size_t) width * sizeof(float);
     cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
-                   width, eps, norm, out);
+                   width, eps, norm, out, embed_row_bytes(width));
     check("embed_rows");
 }
 

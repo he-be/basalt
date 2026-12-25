@@ -65,18 +65,19 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     }
 }
 
-namespace {
 uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
+namespace {
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
 
+uint64_t draft_rings_bytes(const Geometry& g) { return 2 * (uint64_t) g.draft.layers * ring_stride(g.draft); }
+
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows) {
-    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
+    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? draft_rings_bytes(g) : 0);
 }
 
-void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
+void pool_draft_rings(const Geometry& g, uint8_t* p, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
     const uint64_t st = ring_stride(g.draft);
-    uint8_t* p = at + logits_bytes(g, rows);
     dk.assign((size_t) g.draft.layers, nullptr);
     dv.assign((size_t) g.draft.layers, nullptr);
     for (int l = 0; l < g.draft.layers; ++l) {
@@ -86,7 +87,7 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran, int l0, int l1,
-                                  bool main) {
+                                  bool main, int64_t fixed_b) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
@@ -96,7 +97,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
         return n;
     };
-    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter, rows) : 0, full_b = stride(full), ring_b = stride(ring);
+    const uint64_t fixed = fixed_b >= 0 ? (uint64_t) fixed_b : main ? pool_fixed_bytes(g, drafter, rows) : 0, full_b = stride(full), ring_b = stride(ring);
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
@@ -160,6 +161,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -418,7 +420,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         uint64_t vision_extra = 0;
         if (req.vision) {   // [vision] the tower on rank 0, as on one card (stage_vision)
             if (!stage_vision(err)) return fail(err);
-            vision_extra = vision_room(pack_, true, has_drafter(), want);
+            vision_extra = vision_room(pack_, true, has_drafter());
         }
         if (!load_ablation(err)) return fail(err);
         pools_.clear();

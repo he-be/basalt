@@ -71,6 +71,11 @@ void PromptPath::project_tap(int j, int rows, cudaStream_t st) {
     if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
 }
 
+const void* PromptPath::draft_context(int rows, cudaStream_t st) {
+    wg::norm_pack(dacc_, m_->drafter().hidden_norm, m_->drafter().g.eps, m_->geo().n_embd, rows, dact_, nullptr, st);
+    return dact_;
+}
+
 void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
     if (!m_->has_drafter()) return;
     const Geometry& g = m_->geo();
@@ -101,6 +106,22 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
 void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {
     if (!ds_) return;
     DraftScratch& d = x_->draft;
+    if (m_.tensor()) {   // the rows' normed context to rank 1, which keys and values them into its rings behind its window
+        TpRun& t = *sh_->tp;
+        const DraftWeights& w = m_.drafter();
+        DraftScratch& d1 = t.sh1->draft;
+        wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g_.n_embd, n, d.dact, nullptr, s);
+        cudaEventRecord(t.ev_ctx, s);
+        const core::OnDevice on1(t.dev[1]);
+        cudaStreamWaitEvent(t.stream1, t.ev_ctx, 0);
+        cudaMemcpyPeerAsync(d1.dact, t.dev[1], d.dact, t.dev[0], (size_t) n * g_.n_embd * 2, t.stream1);
+        upload_positions(ds_->cpos_h, d1.cpos, n, pos, t.stream1);
+        DraftOps ops{w, g_, d1.dact, nullptr, t.sh1->ws, t.stream1};
+        spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g_), d1.dact, d1.dk, d1.dv, d1.cpos, n, ds_->dk.data(), ds_->dv.data(),
+                                      pos, ds_->cells, t.stream1);
+        note_commit(*ds_, pos, n);
+        return;
+    }
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
     commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
 }

@@ -73,7 +73,8 @@ struct TpRun {
     float* lsend = nullptr;              ///< the same buffer as rank 1 writes it
     uint32_t* error_h = nullptr;         ///< a wait that timed out (mapped host)
     bool p2p = false;                    ///< the ranks write into each other's memory
-    cudaEvent_t ev_dact = nullptr;       ///< the drafter's rows for the head on rank 0 (the drafter's head over both ranks)
+    cudaEvent_t ev_ctx = nullptr;        ///< a window's context rows for the drafter's rings on rank 0
+    cudaEvent_t ev_dact = nullptr;       ///< the drafter's rows for the head on rank 1, whose card runs the drafter's layers
     cudaEvent_t ev_dhead = nullptr;      ///< and rank 1's head rows of them in rank 0's memory
     std::vector<std::pair<int, void*>> dev_bufs;
     std::vector<void*> host;
@@ -106,7 +107,7 @@ struct Shared {
     std::vector<void*> bufs;
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
-    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true, bool draft = true);
+    bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
 };
 
 class Session final : public model::BatchSession {
@@ -284,6 +285,8 @@ private:
     bool tp_sync() const;
     /// `rows` (host fp32 [n][n_embd], or null): a picture's rows in place of the tokens' embeddings
     void tp_prompt(const int32_t* tokens, int n, int64_t pos0, const float* rows = nullptr);
+    /// The last tp_prompt's rows into the drafter's rings on rank 1; the session's stream waits for it.
+    void tp_prompt_commit(int n, int64_t pos0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);

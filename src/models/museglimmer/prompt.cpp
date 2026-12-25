@@ -169,7 +169,8 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq;
     Carve c;
-    const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
+    // ([tensor] its chunks run in tensor_prompt.cpp: no attention here, so no expanded planes of the whole context)
+    const int64_t cells = !m_->cut().split() && !m_->tensor() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
     layout(c, m_->geo(), use_draft, has_stq, cells);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
@@ -217,23 +218,30 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
+void bf16_product(void* blas, uint16_t* wb, void* ws, const float* zero, const Mat& w, float* y, int64_t ld, const void* act, int rows,
+                  cudaStream_t st) {
+    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb, st);
+    const cublasHandle_t h = (cublasHandle_t) blas;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, ws, PromptPath::kBlasWorkspace);
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
+                                          (int) w.K, act, CUDA_R_16BF, (int) w.K, zero, y, CUDA_R_32F, (int) ld,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+}
+
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
-    const uint16_t* wb = wb_;
-    const cublasHandle_t h = (cublasHandle_t) blas_;
-    cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
     if (main_bits_) {   // [split] a later card: the main card's algorithm
-        if (!main_bits_->gemm(w.rows, rows, w.K, w.scale, wb, act, zero_, y, ld, blas_ws_, kBlasWorkspace, st))
+        bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+        cublasSetStream((cublasHandle_t) blas_, st);
+        cublasSetWorkspace((cublasHandle_t) blas_, blas_ws_, kBlasWorkspace);
+        if (!main_bits_->gemm(w.rows, rows, w.K, w.scale, wb_, act, zero_, y, ld, blas_ws_, kBlasWorkspace, st))
             throw std::runtime_error("museglimmer prompt: the main card's cuBLAS algorithm does not run on this card");
         return;
     }
-    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
-                                          (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
-                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+    bf16_product(blas_, wb_, blas_ws_, zero_, w, y, ld, act, rows, st);
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,

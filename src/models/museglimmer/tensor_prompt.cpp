@@ -12,10 +12,13 @@
 // So a row's sums differ from one card's only in the fp32 order of the two halves' products.
 // Each product runs as two calls, own rows then the peer's (a token's row is the same bits at any call length), so the
 // rows the peer waits for go first. The attention runs on each rank's heads over every row, the peer's rows first. With
-// a drafter, rank 1's residual rows go to rank 0 at the tap layers.
+// a drafter, rank 1's residual rows go to rank 0 at the tap layers, and the tap sum's normed rows to rank 1, whose card holds
+// the drafter's rings, beside the layers after the last tap (tp_prompt_commit).
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/prefill/fp4_dense.hpp"
+
+#include <cublas_v2.h>
 
 #include <cmath>
 #include <functional>
@@ -56,12 +59,21 @@ struct TpPrompt {
         float* am_recv[2] = {};                  // the peer's, then the row's (the larger)
         cudaEvent_t am_ready[2] = {}, am_sent[2] = {}, am_used[2] = {};
         float* xfull = nullptr;                  // rank 0 with a drafter: every row's residual at a tap layer
+        // [drafter] rank 1's commit of the chunk's context: its rows (bf16 [kChunk][E]), a product's weights as bf16, cuBLAS's
+        // workspace, a zero, the rows' positions [kChunk][3]
+        void *ctx = nullptr, *blas_ws = nullptr;
+        uint16_t* wb = nullptr;
+        float* zero = nullptr;
+        int32_t* cpos = nullptr;
+        cudaEvent_t ctx_ready = nullptr, ctx_sent = nullptr;   // on rank 0
         cudaEvent_t tap_ready = nullptr, tap_sent = nullptr, tap_used = nullptr, done = nullptr;
     } r[2];
     int32_t* io_h = nullptr;
+    int32_t* cpos_h = nullptr;
+    cublasHandle_t blas = nullptr;               // on rank 1, with a drafter
 
     template <class A>
-    static void lay(Rank& k, const Geometry& g, int64_t F, bool xfull, A&& take) {
+    static void lay(Rank& k, const Geometry& g, int64_t F, int rank, bool drafter, A&& take) {
         const size_t C = kChunk, H = kHalf, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, QG = 2 * qd + 2 * (size_t) g.n_kv * g.hd;
         k.io = (int32_t*) take(2 * C * 4);
         k.x = (float*) take(H * E * 4), k.tmp = (float*) take(H * E * 4);
@@ -78,12 +90,19 @@ struct TpPrompt {
             }
         }
         for (int i = 0; i < 2; ++i) k.am_send[i] = (float*) take(C * 4), k.am_recv[i] = (float*) take(C * 4);
-        k.xfull = xfull ? (float*) take(C * E * 4) : nullptr;
+        k.xfull = drafter && rank == 0 ? (float*) take(C * E * 4) : nullptr;
+        if (drafter && rank == 1) {
+            k.ctx = take(C * E * 2);
+            k.wb = (uint16_t*) take((size_t) g.draft.n_kv * g.draft.hd * E * 2);
+            k.blas_ws = take(PromptPath::kBlasWorkspace);
+            k.zero = (float*) take(4);
+            k.cpos = (int32_t*) take(C * 3 * 4);
+        }
     }
-    static uint64_t bytes(const Geometry& g, int64_t F, bool xfull) {
+    static uint64_t bytes(const Geometry& g, int64_t F, int rank, bool drafter) {
         Rank k;
         uint64_t at = 0;
-        lay(k, g, F, xfull, [&](size_t n) -> void* {
+        lay(k, g, F, rank, drafter, [&](size_t n) -> void* {
             at = (at + 255) & ~(uint64_t) 255;
             at += n;
             return nullptr;
@@ -91,7 +110,7 @@ struct TpPrompt {
         return at;
     }
     static std::vector<cudaEvent_t*> events(Rank& k) {
-        std::vector<cudaEvent_t*> v = {&k.tap_ready, &k.tap_sent, &k.tap_used, &k.done};
+        std::vector<cudaEvent_t*> v = {&k.tap_ready, &k.tap_sent, &k.tap_used, &k.ctx_ready, &k.ctx_sent, &k.done};
         for (int i = 0; i < 2; ++i) v.insert(v.end(), {&k.am_ready[i], &k.am_sent[i], &k.am_used[i]});
         for (Xch& c : k.x_)
             for (int i = 0; i < 2; ++i) v.insert(v.end(), {&c.ready[i], &c.sent[i], &c.used[i]});
@@ -107,6 +126,8 @@ struct TpPrompt {
             if (k.cp) cudaStreamDestroy(k.cp);
             if (k.base) cudaFree(k.base);
         }
+        if (blas) cublasDestroy(blas);
+        if (cpos_h) cudaFreeHost(cpos_h);
         if (io_h) cudaFreeHost(io_h);
     }
 
@@ -121,8 +142,7 @@ struct TpPrompt {
             Rank& k = r[i];
             k.dev = m.device_of(i);
             const core::OnDevice on(k.dev);
-            const bool xf = i == 0 && m.has_drafter();
-            const uint64_t n = bytes(m.rank_geo(), F, xf);
+            const uint64_t n = bytes(m.rank_geo(), F, i, m.has_drafter());
             bool ok = cudaMalloc(&k.base, n) == cudaSuccess && cudaStreamCreateWithFlags(&k.cp, cudaStreamNonBlocking) == cudaSuccess;
             for (cudaEvent_t* e : events(k)) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
             if (!ok) {
@@ -132,19 +152,32 @@ struct TpPrompt {
             }
             uint8_t* b = static_cast<uint8_t*>(k.base);
             uint64_t at = 0;
-            lay(k, m.rank_geo(), F, xf, [&](size_t sz) -> void* {
+            lay(k, m.rank_geo(), F, i, m.has_drafter(), [&](size_t sz) -> void* {
                 at = (at + 255) & ~(uint64_t) 255;
                 void* p = b + at;
                 at += sz;
                 return p;
             });
         }
+        if (!m.has_drafter()) return true;
+        const Geometry& g = m.rank_geo();
+        const core::OnDevice on(r[1].dev);
+        // the keys and values of a commit take the stacked projections' rows (qg), spent once the chunk's layers have run
+        if (2 * (int64_t) g.draft.n_kv * g.draft.hd > 2 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd ||
+            cudaMallocHost((void**) &cpos_h, 3 * (size_t) kChunk * 4) != cudaSuccess || cudaMemset(r[1].zero, 0, 4) != cudaSuccess ||
+            cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) {
+            cudaGetLastError();
+            err = "cannot set up the drafter's context on CUDA" + std::to_string(r[1].dev);
+            return false;
+        }
+        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
+        cublasSetPointerMode(blas, CUBLAS_POINTER_MODE_DEVICE);
         return true;
     }
 };
 
-uint64_t tensor_prompt_bytes(const Geometry& rank_geo, bool rank0_drafter) {
-    return TpPrompt::bytes(rank_geo, rank_geo.n_ff / 2, rank0_drafter);
+uint64_t tensor_prompt_bytes(const Pack& pack, const Geometry& rank_geo, int rank, bool drafter) {
+    return TpPrompt::bytes(rank_geo, pack.geo.n_ff / 2, rank, drafter);
 }
 
 void TpRunPromptDelete::operator()(TpPrompt* p) const { delete p; }
@@ -357,8 +390,16 @@ void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0, const float*
             cudaStreamWaitEvent(s[0], k0.tap_used, 0);
             cudaMemcpyAsync(k0.xfull, k0.x, (size_t) nn[0] * E * 4, cudaMemcpyDeviceToDevice, s[0]);
             cudaStreamWaitEvent(s[0], k1.tap_sent, 0);
+            if (tap == 0) cudaStreamWaitEvent(s[0], k0.ctx_sent, 0);   // the chunk before's context has left (a picture's too)
             sh_->prompt.drafter_tap(tap, k0.xfull, n, s[0]);
             cudaEventRecord(k0.tap_used, s[0]);
+            if (tap == kTaps - 1) {   // the context's rows to rank 1 while the last layers run
+                const void* ctx = sh_->prompt.draft_context(n, s[0]);
+                cudaEventRecord(k0.ctx_ready, s[0]);
+                cudaStreamWaitEvent(k0.cp, k0.ctx_ready, 0);
+                cudaMemcpyPeerAsync(k1.ctx, k1.dev, ctx, k0.dev, (size_t) n * E * 2, k0.cp);
+                cudaEventRecord(k0.ctx_sent, k0.cp);
+            }
         }
         if (l + 1 < g_.n_layers) {
             for (int r = 0; r < 2; ++r) {   // the next layer's attention input to the peer
@@ -375,6 +416,42 @@ void Session::tp_prompt(const int32_t* tokens, int n, int64_t pos0, const float*
     cudaEventRecord(P.r[1].done, s[1]);
     const auto d0 = on(0);
     cudaStreamWaitEvent(stream_, P.r[1].done, 0);
+}
+
+// The chunk's context rows (tp_prompt sent them) through each drafter layer's k and v into its rings, rank 1's: the products of
+// the prompt path (PromptPath::draft_commit), queued behind rank 1's layers.
+void Session::tp_prompt_commit(int n, int64_t pos0) {
+    TpPrompt& P = *sh_->tp->prompt;
+    TpPrompt::Rank& k = P.r[1];
+    const cudaStream_t st = sh_->tp->stream1;
+    const DraftWeights& w = m_.drafter();
+    const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
+    struct Ops {   // spec::dflash2::context_layers' products
+        TpPrompt& P;
+        const DraftWeights& w;
+        int64_t kd;
+        cudaStream_t s;
+        spec::dflash2::LayerVecs layer(int l) const {
+            const DraftLayer& L = w.layers[(size_t) l];
+            return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+        }
+        void kv(int l, const void* a, float* key, float* v, int rows) {
+            TpPrompt::Rank& r = P.r[1];
+            bf16_product(P.blas, r.wb, r.blas_ws, r.zero, w.layers[(size_t) l].k, key, kd, a, rows, s);
+            bf16_product(P.blas, r.wb, r.blas_ws, r.zero, w.layers[(size_t) l].v, v, kd, a, rows, s);
+        }
+    };
+    {
+        const core::OnDevice on(k.dev);
+        cudaStreamWaitEvent(st, P.r[0].ctx_sent, 0);
+        upload_positions(P.cpos_h, k.cpos, n, pos0, st);
+        Ops ops{P, w, kd, st};
+        spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g_), k.ctx, k.qg, k.qg + (size_t) n * kd, k.cpos, n, ds_->dk.data(),
+                                      ds_->dv.data(), pos0, ds_->cells, st);
+        cudaEventRecord(k.done, st);
+    }
+    cudaStreamWaitEvent(stream_, k.done, 0);   // the session's sync covers rank 1's (P.cpos_h, the rings)
+    note_commit(*ds_, pos0, n);
 }
 
 }  // namespace basalt::models::museglimmer

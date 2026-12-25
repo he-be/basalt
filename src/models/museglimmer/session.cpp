@@ -16,7 +16,7 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
 // later card runs no head).
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false, bool has_stq = false) {
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, DraftPart draft = DraftPart::None, bool has_stq = false) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -28,7 +28,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
-    if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
+    if (head && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, draft, a);   // (on the main card, or [tensor] both)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
@@ -66,6 +66,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
+    const DraftPart part = use_draft ? DraftPart::All : DraftPart::None;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -74,8 +75,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     };
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq);   // the side scratch
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, part, pack.has_stq);
+        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, part, pack.has_stq);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0));
     int32_t* pick = nullptr;
@@ -93,11 +94,11 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq);
+    lay_shared(s, g, window_rows(sessions), false, count, false, DraftPart::None, has_stq);
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq));
 }
 
-uint64_t tensor_card_bytes(const Geometry& g) {
+uint64_t tensor_card_bytes(const Pack& pack, const Geometry& g, int rank, int rows, bool drafter) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -105,16 +106,24 @@ uint64_t tensor_card_bytes(const Geometry& g) {
         return mark;
     };
     Shared s;
-    lay_shared(s, g, kRows, false, count, true, false);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, false));
+    lay_shared(s, g, rows, false, count, true, !drafter ? DraftPart::None : rank == 0 ? DraftPart::Ends : DraftPart::Layers);
+    if (rank == 0) {   // the prompt path's buffers (the drafter's taps; lent to the image encoder) and the session's own
+        sum += core::cuda_malloc_bytes(PromptPath::bytes(pack.geo, drafter));
+        int32_t* pick = nullptr;
+        float* lp = nullptr;
+        DraftState ds;
+        lay_own(pick, lp, drafter ? &ds : nullptr, pack.geo, rows, count);
+    }
+    return sum;
 }
 
-uint64_t tensor_link_bytes(const Geometry& g) {
-    const uint64_t slots = (uint64_t) tp::kSlots * kRows * g.n_embd * 4, flags = 4096;
-    return 2 * core::cuda_malloc_bytes(slots + flags) + core::cuda_malloc_bytes((uint64_t) kRows * g.n_vocab * 4);
+uint64_t tensor_link_bytes(const Geometry& g, int rank, int rows) {
+    const uint64_t slots = (uint64_t) tp::kSlots * rows * g.n_embd * 4, flags = 4096;
+    return core::cuda_malloc_bytes(slots) + 2 * core::cuda_malloc_bytes(flags) +
+           (rank == 0 ? core::cuda_malloc_bytes((uint64_t) rows * g.n_vocab * 4) : 0);
 }
 
-bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head, bool draft) {
+bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
     R = rows;
     bool ok = true;
     auto a = [&](size_t bytes) -> void* {
@@ -126,7 +135,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.rank_geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq);
+    const DraftPart part = !m.has_drafter() ? DraftPart::None : !m.tensor() ? DraftPart::All : main ? DraftPart::Ends : DraftPart::Layers;
+    lay_shared(*this, m.rank_geo(), R, main && m.sessions() > 1, a, head, part, m.pack().has_stq);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -170,8 +180,14 @@ bool Session::init(std::string& err) {
     pooled_.clear();
     pooled_.resize((size_t) m_.pool_cards());
     caches1_.assign(m_.tensor() ? (size_t) g_.n_layers : 0, SegKv{});
-    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
+    const bool rings1 = m_.tensor() && m_.has_drafter();   // [tensor] the drafter's rings on rank 1, beside its layers
+    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter() && !rings1, m_.verify_rows()), err);
     if (!fixed) return false;
+    uint8_t* rings = m_.has_drafter() && !rings1 ? fixed + logits_bytes(g_, m_.verify_rows()) : nullptr;
+    if (rings1) {
+        const core::OnDevice on(m_.device_of(1));
+        if (!(rings = (uint8_t*) pooled_[1].add_fixed(draft_rings_bytes(g_), err))) return false;
+    }
     for (int card = 0; card < m_.pool_cards(); ++card) {   // [tensor] a rank's caches: its key/value heads of every layer
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
@@ -212,7 +228,7 @@ bool Session::init(std::string& err) {
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
-        pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
+        pool_draft_rings(g_, rings, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {

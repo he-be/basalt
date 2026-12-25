@@ -212,29 +212,40 @@ inline void note_commit(DraftState& ds, int64_t pos, int n) {
     ds.end = pos + n;
 }
 
+/// Which of the drafter's buffers a scratch holds. [tensor] rank 0 projects the taps and scores the drafts (Ends), rank 1
+/// runs the layers over its rings (Layers).
+enum class DraftPart { None, All, Ends, Layers };
+
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>
-void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) {
+void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, DraftPart part, A&& a) {
+    if (part == DraftPart::None) return;
+    const bool ends = part != DraftPart::Layers, layers = part != DraftPart::Ends;
     const DraftGeometry& d = g.draft;
     // The taps consume R target rows. A pass through the drafter takes B rows, one block for a lone session.
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
-    s.dacc = f(R * E), s.dtmp = f(R * E);
     s.dact = a((size_t) R * E * 2);
-    s.dk = f(R * kd), s.dv = f(R * kd);
-    s.cpos = i(R * 3);
-    s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
-    s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
-    s.att_cells = draft_ring_cells(d);
-    s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
     s.act = a((size_t) B * std::max(E, qd) * 2);
-    s.act_h = a((size_t) B * d.n_ff * 2);
-    s.sel = f(B * d.rank);
-    s.lp = f(kRows * kernels::kLogprobStride);
-    s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
-    s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
-    s.tok = i(B), s.bpos = i(B * 3);
+    s.tok = i(B);
+    if (ends) {
+        s.dacc = f(R * E), s.dtmp = f(R * E);
+        s.sel = f(B * d.rank);
+        s.lp = f(kRows * kernels::kLogprobStride);
+        s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
+        s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
+    }
+    if (layers) {
+        s.dk = f(R * kd), s.dv = f(R * kd);
+        s.cpos = i(R * 3);
+        s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
+        s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
+        s.att_cells = draft_ring_cells(d);
+        s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
+        s.act_h = a((size_t) B * d.n_ff * 2);
+        s.bpos = i(B * 3);
+    }
 }
 
 }  // namespace basalt::models::museglimmer

@@ -138,6 +138,55 @@ bool MuseGlimmerModel::tp_mat_cols(const std::string& name, int64_t rows, int64_
     return true;
 }
 
+// The embedding once in page-locked RAM, its rows packed (embed_rows), read by both ranks' embed kernels in place: a row is
+// 3.7 KB, so a window reads some 60 KB of it and the cards keep its 722 MiB each for the cells.
+bool MuseGlimmerModel::tp_host_embedding(core::LoadPlan& reads, int file, std::string& err) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const int64_t E = pack_.geo.n_embd, Vr = pack_.geo.vocab_rows();
+    const TensorRef* t = pack_.find("token_embd.weight");
+    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(Vr, E) || !nvfp4p::fits(Vr, E)) {
+        err = t ? "token_embd.weight is not NVFP4_PLANES of the vocabulary" : "token_embd.weight is missing";
+        return false;
+    }
+    const size_t row_b = (size_t) embed_row_bytes(E), tile_b = (size_t) (E / 64) * 512;
+    if (cudaHostAlloc(&embd_host_, (size_t) Vr * row_b, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        embd_host_ = nullptr;
+        err = "out of page-locked memory for the embedding";
+        return false;
+    }
+    // 128 rows (a row of scale tiles) at a time
+    std::vector<uint8_t> codes((size_t) E / 2 * 128), scales(tile_b);
+    for (int64_t r0 = 0; r0 < Vr; r0 += 128) {
+        if (!platform::pread_all(fd_, codes.data(), codes.size(), t->offset + (uint64_t) r0 * E / 2) ||
+            !platform::pread_all(fd_, scales.data(), tile_b, t->offset + nvfp4p::scale_offset(Vr, E) + (uint64_t) (r0 / 128) * tile_b)) {
+            err = "cannot read token_embd.weight";
+            return false;
+        }
+        for (int64_t i = 0; i < 128; ++i) {
+            uint8_t* to = static_cast<uint8_t*>(embd_host_) + (size_t) (r0 + i) * row_b;
+            std::memcpy(to, codes.data() + (size_t) i * E / 2, (size_t) E / 2);
+            for (int64_t c = 0; c < E / 16; ++c) to[E / 2 + c] = scales[(size_t) nvfp4p::scale_index(i, c, E)];
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        const core::OnDevice on(device_of(r));
+        load_dev_ = device_of(r);
+        void* d = nullptr;
+        if (cudaHostGetDevicePointer(&d, embd_host_, 0) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot map the embedding on CUDA" + std::to_string(device_of(r));
+            return false;
+        }
+        Mat& em = r ? embd1_ : embd_;
+        em.w = static_cast<const uint8_t*>(d);
+        em.rows = 0;   // packed rows
+        em.K = E;
+        if (!(em.scale = small_f32("token_embd.scale", reads, file, err))) return false;
+    }
+    return true;
+}
+
 bool MuseGlimmerModel::tp_load(core::LoadPlan& reads, int file, std::string& err) {
     const Geometry& g = pack_.geo;
     if (g.n_head % 2 || g.n_kv % 2 || g.n_ff % 128 || (g.n_ff / 2) % 128) {
@@ -161,12 +210,11 @@ bool MuseGlimmerModel::tp_load(core::LoadPlan& reads, int file, std::string& err
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layers1_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.assign((size_t) g.n_layers, 0);
+    if (!tp_host_embedding(reads, file, err)) return false;
     for (int r = 0; r < 2; ++r) {
         load_dev_ = device_of(r);
         const uint64_t at = weight_bytes_;
-        Mat& em = r ? embd1_ : embd_;
         Mat& hm = r ? head1_ : head_;
-        if (!mat("token_embd", Vr, E, reads, file, em, err)) return false;
         if (!tp_mat_rows("output", Vr, E, {r ? std::pair<int64_t, int64_t>{tp_v0_, Vr - tp_v0_} : std::pair<int64_t, int64_t>{0, tp_v0_}}, reads,
                          file, hm, err))
             return false;
@@ -238,14 +286,20 @@ model::Result MuseGlimmerModel::tp_fit(int64_t want, uint64_t vision_extra) {
             const core::OnDevice on(device_of(r));
             core::gpu_mem_info(&free_b, &total_b);
         }
-        const uint64_t spare = r == 0 ? reserve + vision_extra : kSplitMargin;   // [vision] the encoder runs on rank 0
+        // rank 1's spare is the asked reserve too when one is given: the context is the same on both
+        const uint64_t spare = r == 0 ? reserve + vision_extra : flags_.vram_reserve_given ? std::min(reserve, kSplitMargin) : kSplitMargin;   // [vision] the encoder runs on rank 0
         Pack tp_pack; tp_pack.geo = tp_geo_; tp_pack.has_stq = pack_.has_stq;
-        core::KvFloorShape shape = kv_floor_shape(tp_pack, kv_, want, n_sess, has_drafter(), verify_rows(), gran, 0, -1, r == 0);
+        core::KvFloorShape shape = kv_floor_shape(tp_pack, kv_, want, n_sess, has_drafter(), verify_rows(), gran, 0, -1, r == 0,
+                                                     r == 0 ? (int64_t) pool_fixed_bytes(pack_.geo, false, verify_rows())
+                                                            : has_drafter() ? (int64_t) draft_rings_bytes(pack_.geo) : 0);
         shape.label = "CUDA" + std::to_string(device_of(r));
-        const uint64_t own = (r == 0 ? shared_bytes(tp_geo_, want, kv_, n_sess, has_drafter()) + kSessionOwn + tensor_link_bytes(pack_.geo)
-                                     : tensor_card_bytes(tp_geo_) + kCardSlack + kSessionGraphs) +
-                             tensor_prompt_bytes(tp_geo_, r == 0 && has_drafter());
+        const uint64_t own = tensor_card_bytes(pack_, tp_geo_, r, window_rows(), has_drafter()) + kCardSlack + kSessionGraphs +
+                             tensor_link_bytes(pack_.geo, r, window_rows()) + tensor_prompt_bytes(pack_, tp_geo_, r, has_drafter()) +
+                             (r == 0 ? kSessionOwn : 0);
         const uint64_t need = own + spare + shape.plan.conv(want);
+        basalt::log::info("basalt museglimmer", "gpu-mode tensor: %s: %llu of %llu MiB for the context's cells, the scratch and %llu MiB kept free",
+                          flags_.gpus.cards[(size_t) r].label.c_str(), (unsigned long long) (need >> 20), (unsigned long long) (free_b >> 20),
+                          (unsigned long long) (spare >> 20));
         if (need > free_b)
             return {model::Status::Error,
                     core::refuse_settings("gpu-mode tensor: --max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +

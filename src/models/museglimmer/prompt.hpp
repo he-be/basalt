@@ -25,6 +25,11 @@ struct Geometry;
 struct DraftState;
 struct Mat;
 
+/// y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16 to `wb` for the call: exact) on the BF16
+/// tensor cores, through cuBLAS handle `blas` with its workspace `ws` (PromptPath::kBlasWorkspace) and a device zero.
+void bf16_product(void* blas, uint16_t* wb, void* ws, const float* zero, const Mat& w, float* y, int64_t ld, const void* act, int rows,
+                  cudaStream_t st);
+
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
 public:
@@ -58,6 +63,9 @@ public:
     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
+    /// [tensor] The last chunk's context rows, the tap sum normed, as bf16 [rows][n_embd] (rank 1 commits them).
+    const void* draft_context(int rows, cudaStream_t st);
+    static constexpr size_t kBlasWorkspace = 32u << 20;
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
@@ -91,7 +99,6 @@ private:
     float* gsd_ = nullptr;                                      // and its token scales [C]
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
-    static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms
     PromptPath* main_ = nullptr;                                // [split] on a later card: the main card's path, its taps' home

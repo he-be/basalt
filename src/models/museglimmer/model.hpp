@@ -79,19 +79,19 @@ public:
     int64_t context() const override { return ctx_; }
     std::string gpu_report(int card) const override {
         if (card < 0) return std::string();
-        if (tp_) return card == 0 ? "rank 0: half of every layer, head rows 0-" + std::to_string(tp_v0_ - 1) + ", embedding, drafter"
-                                  : "rank 1: half of every layer, head rows " + std::to_string(tp_v0_) + "-, embedding";
+        if (tp_) return card == 0 ? "rank 0: half of every layer, head rows 0-" + std::to_string(tp_v0_ - 1) + (has_drafter() ? ", the drafter's taps and head" : "")
+                                  : "rank 1: half of every layer, head rows " + std::to_string(tp_v0_) + "-" + (has_drafter() ? ", the drafter's layers" : "");
         return split_report((size_t) card);
     }
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
+    const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd] ([tensor] rows 0: packed, embed_rows)
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
     /// [tensor] gpu-mode tensor over two cards (tensor_load.cpp): rank r's layer shard (its query heads [r n_head/2, ..),
-    /// its key/value head, its half of the MLP), its full embedding, its rows of the head and its norms. Rank 0 is the main
+    /// its key/value head, its half of the MLP), the embedding (one copy in page-locked RAM both read), its rows of the head and its norms. Rank 0 is the main
     /// card's (layer(l) etc.).
     bool tensor() const { return tp_; }
     const LayerWeights& layer(int l, int rank) const { return rank ? layers1_[(size_t) l] : layers_[(size_t) l]; }
@@ -166,6 +166,7 @@ private:
     model::Result split_pools();
     // [tensor] tensor_load.cpp
     bool tp_load(core::LoadPlan& reads, int file, std::string& err);
+    bool tp_host_embedding(core::LoadPlan& reads, int file, std::string& err);
     bool load_ablation(std::string& err);
     bool tp_mat_rows(const std::string& name, int64_t full_rows, int64_t K, const std::vector<std::pair<int64_t, int64_t>>& blocks,
                      core::LoadPlan& reads, int file, Mat& m, std::string& err);
@@ -177,6 +178,7 @@ private:
     Geometry tp_geo_;
     std::vector<LayerWeights> layers1_;
     Mat embd1_, head1_, head_full_;
+    void* embd_host_ = nullptr;              ///< [tensor] the embedding's page-locked copy
     float* output_norm1_ = nullptr;
     int64_t tp_v0_ = 0;
     uint64_t tp_bytes_[2] = {0, 0};
@@ -243,23 +245,28 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
-/// The drafter's rings in a fixed region at `at` (its bytes past the logits): layer l's keys at [2 l], values at [2 l + 1].
-void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
+/// Its parts: the logits' bytes, where the rings start, and the rings' ([tensor] a fixed region of rank 1's pool).
+uint64_t logits_bytes(const Geometry& g, int rows);
+uint64_t draft_rings_bytes(const Geometry& g);
+/// The drafter's rings at `at`: layer l's keys at [2 l], values at [2 l + 1].
+void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
-/// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
+/// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split. `fixed` (>= 0): its bytes instead.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true);
+                                  int l0 = 0, int l1 = -1, bool main = true, int64_t fixed = -1);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false);
-/// [tensor] Rank 1's device bytes beside its weights and pool: its forward scratch with the head's rows (session.cpp).
-uint64_t tensor_card_bytes(const Geometry& g);
-/// [tensor] A rank's prompt chunk buffers (tensor_prompt.cpp; rank 0 with a drafter: every row's residual for its taps).
-uint64_t tensor_prompt_bytes(const Geometry& rank_geo, bool rank0_drafter);
+/// [tensor] A rank's device bytes beside its weights and pool: its forward scratch (`rows` rows) with the head's rows and its
+/// part of the drafter's, on rank 0 the prompt path's buffers and the session's own too (session.cpp).
+uint64_t tensor_card_bytes(const Pack& pack, const Geometry& rank_geo, int rank, int rows, bool drafter);
+/// [tensor] A rank's prompt chunk buffers (tensor_prompt.cpp; with a drafter: rank 0 every row's residual for its taps, rank 1
+/// the context rows it commits to the rings).
+uint64_t tensor_prompt_bytes(const Pack& pack, const Geometry& rank_geo, int rank, bool drafter);
 /// [tensor] The ranks write into each other's memory (P2P both ways; BASALT_TP_LINK=host: the mapped-host path instead).
 bool tensor_p2p(int dev0, int dev1);
-/// [tensor] The exchange's device bytes on rank 0 (the receive slots, flags and rank 1's logits).
-uint64_t tensor_link_bytes(const Geometry& g);
+/// [tensor] The exchange's device bytes on a rank (the receive slots and flags; on rank 0 rank 1's logits).
+uint64_t tensor_link_bytes(const Geometry& g, int rank, int rows);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "basalt/model/batch_rows.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_segs.hpp"
 
 #include <cstddef>
@@ -200,6 +201,9 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 /// out[r] = rms(row tokens[r] of an NVFP4_PLANES table [n_rows][width]) (no weight): the code times its UE4M3 group scale
 /// times *scale (the table's FP32 tensor scale), then the weightless RMS norm (eps).
 /// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
+/// `n_rows` 0: a table of packed rows, each its codes then its group scales in order, embed_row_bytes(width) apart: the form
+/// a table read in place from the host's memory takes (a row is then a few large reads).
+inline constexpr int64_t embed_row_bytes(int64_t width) { return (width / 2 + width / 16 + 127) / 128 * 128; }
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).

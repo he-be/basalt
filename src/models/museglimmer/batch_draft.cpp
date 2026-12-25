@@ -54,6 +54,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     // drafts' chances. A path's chances are real, so DraftPolicy::window picks the window from them, as a batch
     // round's does; a lone block on one card keeps its tree.
     const bool tree = count == 1 && !m_.cut().split() && !m_.tensor();
+    // [tensor] the layers run on rank 1 over its rings (dl, sl: its scratch and stream), the scoring on rank 0
+    TpRun* tr = m_.tensor() ? sh_->tp.get() : nullptr;
+    DraftScratch& dl = tr ? tr->sh1->draft : d;
+    const cudaStream_t sl = tr ? tr->stream1 : s;
+    const int dev_l = tr ? tr->dev[1] : m_.device();
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
@@ -67,7 +72,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             for (int t = 1; t < B; ++t) ds.tok_h[t] = dg.mask_id;
             cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
             cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
-            upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
+            {
+                const core::OnDevice on(dev_l);
+                if (tr) cudaMemcpyAsync(dl.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, sl);
+                upload_positions(ds.pos_h, dl.bpos + (size_t) r0[k] * 3, B, pos[i], sl);
+            }
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
         }
         // the drafts each block offers: a lone block every one the window and the context take (its tree walks all B - 1
@@ -82,38 +91,52 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         }
         // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
         const int Rh = h0[S];
-        {
-            bk::PdlScope pdl(true, true);
-            const Mat& em = m_.embedding();
-            embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+        const auto layers = [&] {
+            const Mat& em = m_.embedding(tr ? 1 : 0);
+            const wg::Workspace& ws = tr ? tr->sh1->ws : sh.ws;
+            embed_rows(em.w, em.scale, em.rows, dl.tok, R, E, g_.rms_eps, dl.x, sl, false);
             spec::dflash2::Scratch<float> sc;
-            sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
-            sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
-            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+            sc.x = dl.x, sc.xn = dl.xn, sc.dyn = dl.dyn, sc.bq = dl.bq, sc.bk = dl.bk, sc.bv = dl.bv, sc.bqo = dl.bqo;
+            sc.battn = dl.battn, sc.tmp = dl.tmp, sc.bpos = dl.bpos;
+            DraftOps ops{w, g_, dl.act, dl.xn, ws, sl, dl.act_h};
+            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, dl.att_cells, sl);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
-            const float* rows = d.x + E;
+            const float* rows = dl.x + E;
             if (S > 1) {
                 for (int k = 0; k < S; ++k)
-                    cudaMemcpyAsync(d.tmp + (size_t) h0[k] * E, d.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4, cudaMemcpyDeviceToDevice, s);
-                rows = d.tmp;
+                    cudaMemcpyAsync(dl.tmp + (size_t) h0[k] * E, dl.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4,
+                                    cudaMemcpyDeviceToDevice, sl);
+                rows = dl.tmp;
             }
-            wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
-            const int64_t Vr = g_.vocab_rows();
-            TpRun* tp = m_.tensor() && sh_->tp && sh_->tp->p2p ? sh_->tp.get() : nullptr;
-            if (tp) {   // [tensor] rank 1's head rows of the drafts straight into rank 0's, beside rank 0's own
-                cudaEventRecord(tp->ev_dact, s);
-                const core::OnDevice on1(tp->dev[1]);
+            wg::norm_pack(rows, w.norm, dg.eps, E, Rh, dl.act, nullptr, sl);
+        };
+        const int64_t Vr = g_.vocab_rows();
+        TpRun* tp = tr && tr->p2p ? tr : nullptr;
+        if (tr) {
+            const core::OnDevice on1(tr->dev[1]);
+            {
+                bk::PdlScope pdl(true, true);
+                layers();
+            }
+            cudaEventRecord(tr->ev_dact, sl);
+            if (tp) {   // rank 1's head rows of the drafts straight into rank 0's, beside rank 0's own
                 bk::PdlScope plain(false);
-                cudaStreamWaitEvent(tp->stream1, tp->ev_dact, 0);
-                cudaMemcpyPeerAsync(tp->sh1->act, tp->dev[1], d.act, tp->dev[0], (size_t) Rh * E * 2, tp->stream1);   // its rows ([rows][E] bf16)
                 const Mat& h1 = m_.head(1);
                 wg::Call c1;
                 c1.fmt = wg::Format::Nvfp4;
                 c1.K = E;
                 c1.m[0] = {h1.w, h1.rows, h1.scale, sh.hraw + m_.head_split(), Vr};
-                wg::gemm(c1, tp->sh1->act, Rh, tp->sh1->ws, tp->stream1);
-                cudaEventRecord(tp->ev_dhead, tp->stream1);
+                wg::gemm(c1, dl.act, Rh, tp->sh1->ws, sl);
+            }
+            cudaEventRecord(tr->ev_dhead, sl);
+        }
+        {
+            bk::PdlScope pdl(true, true);
+            if (tr) {   // the block's rows ([rows][E] bf16) from rank 1
+                cudaStreamWaitEvent(s, tr->ev_dact, 0);
+                cudaMemcpyPeerAsync(d.act, tr->dev[0], dl.act, tr->dev[1], (size_t) Rh * E * 2, s);
+            } else {
+                layers();
             }
             const Mat& hm = tp ? m_.head(0) : m_.draft_head();
             wg::Call c;
@@ -130,7 +153,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, d.act, Rh, sh.ws, s);
-            if (tp) cudaStreamWaitEvent(s, tp->ev_dhead, 0);   // (after the PDL chain: the logprobs read rank 1's rows)
+            if (tr) cudaStreamWaitEvent(s, tr->ev_dhead, 0);   // (after the PDL chain: the logprobs read rank 1's rows)
         }
         for (int k = 0; k < S; ++k) {
             DraftState& ds = *ss[act[a0 + (size_t) k]]->ds_;
