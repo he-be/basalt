@@ -244,10 +244,12 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
-    // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.multi_card() ? 0 : kChunk; }
+    // a split reads its prompts alone (its prompt chunks cross the cards on their streams); tensor mode reads a chunk between
+    // the other slots' windows, and with none running four, two of them in flight, before a shorter request may go first
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    int prefill_alone_rows() const override { return m_.tensor() ? 4 * kChunk : prefill_window_rows(); }
     int64_t prompt_checkpoint_rows() const override { return m_.multi_card() ? 0 : m_.flags().prompt_cache_every; }
-    int prefill_beside_rows() const override { return 1; }
+    int prefill_beside_rows() const override { return m_.tensor() ? std::numeric_limits<int>::max() : 1; }
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
