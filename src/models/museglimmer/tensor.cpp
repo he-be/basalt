@@ -35,6 +35,8 @@ namespace {
 
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kCardSlack = 256 * kMiB;
+/// The plan's room for what it does not count exactly: closer to the card's end than this, token_embd goes to RAM.
+constexpr uint64_t kEmbdMargin = 256 * kMiB;
 
 uint64_t main_reserve(const model::LoadRequest& req) {
     return (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0).mib * kMiB;
@@ -345,8 +347,9 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
     floor_shape_ = floor_shapes_[0];
     ctx_ = want;
     basalt::log::info("basalt museglimmer",
-                      "weights: %.2f GiB of NVFP4 tensor-sharded across 2 cards; context %lld x %d sessions, %s KV",
-                      (double) weight_bytes_ / (double) (1ull << 30), (long long) ctx_, n_sess, kv_name(kv_));
+                      "weights: %.2f GiB of NVFP4 tensor-sharded across 2 cards%s; context %lld x %d sessions, %s KV",
+                      (double) weight_bytes_ / (double) (1ull << 30), host_embedding_bytes_ > 0 ? ", token_embd in mapped page-locked RAM" : "",
+                      (long long) ctx_, n_sess, kv_name(kv_));
     return {};
 }
 
@@ -418,6 +421,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
     const uint64_t rope_w = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
                             core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
 
+    const TensorRef* embd = pack.find("token_embd.weight");
+    const uint64_t table = embd ? embd->bytes : 0;
     std::vector<model::KvFloorAt> at;
     for (int i = 0; i < kTensorCards; ++i) {
         model::CardMemory c;
@@ -435,6 +440,15 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         shape.label = "CUDA" + std::to_string(c.device);
         const uint64_t conv = shape.plan.conv(want);
         c.kv_full = conv + (i == 0 ? kSessionOwn : 0);
+        if (i == 0 && table > 0) {   // the input table leaves the card when the context does not fit beside it
+            const uint64_t all = c.weights + c.workspace + c.reserve + c.kv_full;
+            const uint64_t held = core::cuda_malloc_bytes(table);
+            const bool pins = !ask.host_pinnable || *ask.host_pinnable >= table;
+            if (pins && all + kEmbdMargin > c.free && all - held <= c.free) {
+                c.weights -= held;
+                p.host.pinned += table;
+            }
+        }
         for (int l = 0; l < g.n_layers; ++l)
             if (!g.swa[(size_t) l]) c.kv_per_token += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, false), g.n_kv / 2, g.hd);
         const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
@@ -466,6 +480,29 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         }
     }
     p.host.available = ask.host_available;
+}
+
+bool tensor_maps_embedding(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, const std::vector<int>& devices,
+                           std::optional<uint64_t> host_pinnable) {
+    model::MemoryAsk ask;
+    ask.req = req;
+    ask.host_pinnable = host_pinnable;
+    for (const int d : devices) {
+        const core::OnDevice on(d);
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        model::CardRoom room;
+        room.device = d;
+        room.free = free_b;
+        room.total = total_b;
+        ask.cards.push_back(room);
+    }
+    model::MemoryPlan p;
+    plan_tensor_memory(ask, pack, want, kv, p);
+    return p.host.pinned > 0;
 }
 
 }  // namespace basalt::models::museglimmer

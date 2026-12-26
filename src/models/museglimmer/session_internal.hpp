@@ -275,10 +275,14 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
-    // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.multi_card() ? 0 : prompt_grid(g_, m_.flags().prompt_cache_every); }
+    // a split reads its prompts alone (its prompt chunks cross the cards on their streams); tensor mode reads a chunk between
+    // the other slots' windows, and with none running four, two of them in flight, before a shorter request may go first
+    int prefill_window_rows() const override {
+        return m_.tensor() ? kCheckpointGrid : m_.multi_card() ? 0 : prompt_grid(g_, m_.flags().prompt_cache_every);
+    }
+    int prefill_alone_rows() const override { return m_.tensor() ? 4 * kCheckpointGrid : prefill_window_rows(); }
     int64_t prompt_checkpoint_rows() const override { return m_.multi_card() ? 0 : m_.flags().prompt_cache_every; }
-    int prefill_beside_rows() const override { return 1; }
+    int prefill_beside_rows() const override { return m_.tensor() ? std::numeric_limits<int>::max() : 1; }
     bool prefill_pictures_as_text() const override { return !m_.multi_card(); }   // two cards read a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }

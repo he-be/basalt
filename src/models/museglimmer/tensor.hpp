@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -32,6 +33,11 @@ bool tensor_fits(const Geometry& g, std::string& err);
 
 /// The dry run of a tensor-parallel start (memory_plan.hpp).
 void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
+
+/// Whether a tensor start keeps token_embd in mapped page-locked RAM: the main card holds the context only without it (the
+/// dry run's own rule, on the cards' free memory before the load).
+bool tensor_maps_embedding(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, const std::vector<int>& devices,
+                           std::optional<uint64_t> host_pinnable);
 
 /// A prompt chunk in flight: each card's prompt path and stream, and what orders the exchange of the partial sums. A card's
 /// copy stream sends its packed rows into the other card's inbox, so the cards' streams are free for the other lane's chunk

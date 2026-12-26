@@ -381,6 +381,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         defer_embd = (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
     }
 
+    if (tensor_) placement.map_embd_host = tensor_maps_embedding(pack_, req, want, kv_, tensor_devs_, platform::known_pinnable_memory());
+
     // Keep the input first in the file reads even when its allocation comes last.
     core::LoadPlan card_reads;
     core::LoadPlan& head_reads = defer_embd ? card_reads : reads;
@@ -781,6 +783,12 @@ int MuseGlimmerModel::host_vmm_layers() const {
 uint64_t MuseGlimmerModel::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
+    if (tensor_) {   // each card holds its half of every layer's K/V heads
+        const int n_kv = card < 0 ? g.n_kv : g.n_kv / 2;
+        for (int l = 0; l < g.n_layers; ++l)
+            if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv_, false, n_kv);
+        return n;
+    }
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l] && !layer_host_vmm(l) && (card < 0 || card_of(l) == card))
             n += 2 * cell_bytes(g, kv_, false);
