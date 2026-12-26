@@ -9,7 +9,8 @@
 // fp16 buffer and run the direct fp16 tile path over the same tile width, giving the same bits as inline conversion.
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
-// base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
+// base 2 (the hardware's ex2). The scores accumulate in fp32; a tile's weighted values accumulate in fp16, at twice the rate, and
+// each tile's sum joins the row's fp32 sums, so the rounding does not grow with the keys. A row's output is multiplied by sigmoid of its gate as it is stored.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
@@ -43,6 +44,12 @@ __device__ __forceinline__ void ldsm4t(unsigned& r0, unsigned& r1, unsigned& r2,
 __device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// The same product with fp16 accumulators: c[0] holds row g's two columns, c[1] row g + 8's.
+__device__ __forceinline__ void mma_h(unsigned (&c)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
@@ -419,24 +426,29 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 mma(s[2 * kb + 1], qf[ks], b2, b3);
             }
     };
-    const auto values = [&](int kb, const unsigned (&pa)[4], const __half* Vt) {
+    const auto values = [&](int kb, const unsigned (&pa)[4], const __half* Vt, unsigned (&y)[NT][2]) {
 #pragma unroll
         for (int dt = 0; dt < NT; dt += 2) {
             unsigned b0, b1, b2, b3;
             ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
-            mma(o[dt], pa, b0, b1);
-            mma(o[dt + 1], pa, b2, b3);
+            mma_h(y[dt], pa, b0, b1);
+            mma_h(y[dt + 1], pa, b2, b3);
         }
     };
-    const auto rescale = [&](int e, float corr) {
+    // The row's sums rescaled to the tile's maximum, plus the tile's.
+    const auto fold = [&](const float (&corr)[2], const unsigned (&y)[NT][2]) {
 #pragma unroll
-        for (int dt = 0; dt < NT; ++dt) {
-            o[dt][2 * e] *= corr;
-            o[dt][2 * e + 1] *= corr;
-        }
+        for (int dt = 0; dt < NT; ++dt)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&y[dt][e]));
+                o[dt][2 * e] = __fmaf_rn(o[dt][2 * e], corr[e], v.x);
+                o[dt][2 * e + 1] = __fmaf_rn(o[dt][2 * e + 1], corr[e], v.y);
+            }
     };
     const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt, PromptTile* result) {
         float gain[2] = {};
+        unsigned y[NT][2] = {};
         float p[2][NK][2];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -472,8 +484,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
-            if constexpr (kPipe) gain[e] = corr;
-            else rescale(e, corr);
+            gain[e] = corr;
         }
         if constexpr (kPipe) {
             result->gain[lane] = make_float2(gain[0], gain[1]);
@@ -484,8 +495,9 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
                                     h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
             if constexpr (kPipe) result->weights[kb][lane] = make_uint4(pa[0], pa[1], pa[2], pa[3]);
-            else values(kb, pa, Vt);
+            else values(kb, pa, Vt, y);
         }
+        if constexpr (!kPipe) fold(gain, y);
     };
     if constexpr (kPipe) {
         // Each intermediate has the lifetime of its KV stage. Refill waits for the last
@@ -519,8 +531,8 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 bar_wait(full + s, parity);
                 bar_wait(weighted + ix, parity);
                 const float2 gain = slot.gain[lane];
-                rescale(0, gain.x);
-                rescale(1, gain.y);
+                const float corr[2] = {gain.x, gain.y};
+                unsigned y[NT][2] = {};
                 if (t0 + i == t1) {
                     const float2 sums = slot.den[lane];
                     l[0] = sums.x, l[1] = sums.y;
@@ -529,8 +541,9 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 for (int kb = 0; kb < kKeys / 16; ++kb) {
                     const uint4 v = slot.weights[kb][lane];
                     const unsigned pa[4] = {v.x, v.y, v.z, v.w};
-                    values(kb, pa, keys_of(s) + kKeys * HD);
+                    values(kb, pa, keys_of(s) + kKeys * HD, y);
                 }
+                fold(corr, y);
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
                 bar_arrive(empty + s);
             }
