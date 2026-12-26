@@ -31,6 +31,8 @@
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/split_run.hpp"
+#include "models/museglimmer/tensor.hpp"
+#include <array>
 
 #include <cuda_runtime.h>
 
@@ -101,6 +103,7 @@ struct Shared {
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
+    std::unique_ptr<TensorShared> tensor;                                // [tensor] two-card exchange and rank 1 scratch (tensor.hpp)
     std::vector<void*> bufs;
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
@@ -160,14 +163,15 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // A split submits the per-card graphs and optional head in split_window.
-    bool batch_captured() const override { return !m_.cut().split(); }
+    // a split runs its windows' graphs itself, one a card (split_window)
+    bool batch_captured() const override { return !m_.multi_card(); }
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
+    bool batch_end(std::optional<cudaError_t> synced) override { return synced == cudaSuccess && cards_met(); }
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -228,7 +232,7 @@ public:
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
     bool reuses_restored_cells() const override {
-        return alone() && !m_.cut().split() && m_.kv_type() == KvType::I8 &&
+        return alone() && !m_.cut().split() && !m_.tensor() && m_.kv_type() == KvType::I8 &&
                m_.kv_host_vmm() && !m_.flags().kv_host_vmm_auto;
     }
     size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
@@ -241,8 +245,8 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
-    int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
+    int prefill_window_rows() const override { return m_.multi_card() ? 0 : kChunk; }
+    int64_t prompt_checkpoint_rows() const override { return m_.multi_card() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
@@ -310,6 +314,22 @@ private:
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
+    // [tensor] tensor_forward.cpp: two-card tensor parallelism
+    bool tensor_init(std::string& err);
+    bool tensor_sync() const;
+    /// False once a card gave up waiting for the other one: read after a window's sync, whose rows are wrong then.
+    bool cards_met() const;
+    /// The window's sync, and whether its rows count.
+    bool settled();
+    KvSegs kv_segs_rank(int l, int rank) const;
+    // a card's part of a window: its rows in, layer after layer, and the main card's head
+    void tensor_begin(int rank, int rows);
+    void tensor_layer(int l, int rank, int rows, bool tree);
+    void tensor_head(int rows, int head, float* logits);
+    void tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s);
+    bool tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false);
+    void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0);
+    int tensor_read(const model::PrefillRequest& r, int t0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
@@ -322,6 +342,7 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
+    std::vector<SegKv> tensor_caches_;       // [tensor] rank 1's [layer]
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
