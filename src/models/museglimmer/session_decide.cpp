@@ -43,6 +43,7 @@ void Session::tensor_decide(const int32_t* tokens, int n, const std::vector<int3
     const int both = ts.p2p && n <= kTile ? kBoth : 0;
     const int64_t F = g_.n_ff / 2, piece = E / kPieces, rows2 = both * piece;
     const size_t down2 = (size_t) rows2 * (size_t) (F / 2 + F / 16);
+    bool copied = false;
     each([&](int r, PromptPath&, cudaStream_t) {
         constexpr size_t bytes = kParts * fp4d::kFlowCounters * sizeof(uint32_t);
         if (!a.counters[r] && (cudaMalloc((void**) &a.counters[r], bytes) != cudaSuccess || cudaMemset(a.counters[r], 0, bytes) != cudaSuccess))
@@ -57,6 +58,11 @@ void Session::tensor_decide(const int32_t* tokens, int n, const std::vector<int3
                 cudaMemcpyPeer(to + (size_t) rows2 * c, ts.devs[r], w + (size_t) E * c + from * k, ts.devs[1 - r], (size_t) rows2 * k) != cudaSuccess)
                 throw std::runtime_error("the other card's MLP weights");
         }
+        copied = true;
+    });
+    // cudaMemcpyPeer returns before its copy ends, and the streams below do not wait for it
+    if (copied) each([&](int, PromptPath&, cudaStream_t) {
+        if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("the other card's MLP weights");
     });
     each([&](int r, PromptPath& p, cudaStream_t st) {
         cudaEventRecord(a.packed[r], later[r]);   // the plan's tables are on their way there
