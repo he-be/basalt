@@ -127,6 +127,8 @@ public:
     void free_kv_prefetch();
 
 private:
+    /// A decision read's pictures over their tokens' embedded rows.
+    void put_pictures(cudaStream_t st);
     /// The attention of prepared rows: a decision read's or the prompt's.
     void attend(const AttnPrompt& a, int rows, cudaStream_t st);
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.

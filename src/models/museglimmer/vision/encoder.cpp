@@ -74,6 +74,7 @@ struct ImageEncoder::Impl {
     bool reuse_logged = false;
     uint8_t* base = nullptr;       // the open region
     uint8_t* owned = nullptr;      // only a separate allocation goes back to the driver
+    uint8_t* resident = nullptr;   // every layer's weights on the card (keep_on_card)
     int region_patches = 0;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
@@ -137,6 +138,7 @@ struct ImageEncoder::Impl {
 
     ~Impl() {
         drop();
+        if (resident) cudaFree(resident);
         if (blas) cublasDestroy(blas);
         for (int i = 0; i < 2; ++i) {
             if (ready[i]) cudaEventDestroy(ready[i]);
@@ -197,6 +199,25 @@ void ImageEncoder::set_lender(basalt::vision::RegionLender lender, std::span<uin
     if (!impl_) return;
     impl_->lender = std::move(lender);
     impl_->scratch = scratch;
+}
+bool ImageEncoder::keep_on_card(std::string& err) {
+    if (!impl_) {
+        err = "started without --vision";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (m.resident) return true;
+    const uint64_t bytes = (uint64_t) m.g.layers * m.ls.bytes;
+    if (cudaMalloc((void**) &m.resident, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        m.resident = nullptr;
+        err = "no device memory for the image encoder's weights (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
+        return false;
+    }
+    if (cuda_ok(cudaMemcpy(m.resident, m.host + m.g_bytes, bytes, cudaMemcpyHostToDevice), "the encoder's weights", err)) return true;
+    cudaFree(m.resident);
+    m.resident = nullptr;
+    return false;
 }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::region_bytes(impl_->g, cells) : 0; }
@@ -419,7 +440,8 @@ bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int 
     return true;
 }
 
-bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& out, std::string& err, std::vector<float>* shuffled) {
+bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& out, std::string& err, std::vector<float>* shuffled,
+                       float* on_card) {
     if (!impl_) {
         err = "started without --vision";
         return false;
@@ -506,6 +528,7 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
 
     const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
+        if (m.resident) return;
         const int bi = l & 1;
         if (l >= 2) cudaStreamWaitEvent(m.cs, m.freed[bi], 0);
         ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[bi], host_layers + (uint64_t) l * m.ls.bytes, m.ls.bytes, cudaMemcpyHostToDevice,
@@ -542,8 +565,8 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
     float* att = (float*) r.big2;
     for (int l = 0; ok && l < g.layers; ++l) {
         const int bi = l & 1;
-        cudaStreamWaitEvent(s, m.ready[bi], 0);
-        const uint8_t* L = r.layer[bi];
+        if (!m.resident) cudaStreamWaitEvent(s, m.ready[bi], 0);
+        const uint8_t* L = m.resident ? m.resident + (uint64_t) l * m.ls.bytes : r.layer[bi];
         auto F32 = [&](uint64_t off) { return (const float*) (L + off); };
         // attention: q, k, v a chunk of rows at a time, then the window's or frame's attention, then proj
         for (int r0 = 0; r0 < n; r0 += kChunk) {
@@ -598,8 +621,10 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         float* y = (float*) r.big1;
         linear(h1, G0 + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_rms(y, nm, E, g.text_eps, s);
-        out.resize((size_t) nm * E);
-        ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);
+        const size_t bytes = (size_t) nm * E * 4;
+        if (!on_card) out.resize((size_t) nm * E);
+        ok = ok && cuda_ok(on_card ? cudaMemcpyAsync(on_card, y, bytes, cudaMemcpyDeviceToDevice, s)
+                                   : cudaMemcpyAsync(out.data(), y, bytes, cudaMemcpyDeviceToHost, s), "the rows", err);
     }
     ok = cuda_ok(cudaStreamSynchronize(s), "the encoder", err) && ok;
     cudaStreamSynchronize(m.cs);

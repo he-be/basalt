@@ -170,6 +170,13 @@ void PromptPath::decide(const DecidePlan* plan, cudaStream_t st) {
     put(0, plan->runs[0]), put(4 * C, plan->runs[1]), put(8 * C, plan->cells);
 }
 
+void PromptPath::put_pictures(cudaStream_t st) {
+    if (!plan_read_) return;
+    const size_t E = (size_t) m_->geo().n_embd;
+    for (const DecidePlan::Picture& p : plan_read_->pictures)
+        cudaMemcpyAsync(x_ + (size_t) p.row * E, p.from, (size_t) p.n * E * 4, cudaMemcpyDeviceToDevice, st);
+}
+
 void PromptPath::attend(const AttnPrompt& a, int rows, cudaStream_t st) {
     if (!plan_read_) return attn_prompt(a, rows, st);
     AttnDecide d;
@@ -302,6 +309,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     } else {
         embed_tokens(m, io_, rows, x_, st);
     }
+    put_pictures(st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter);
 }
@@ -608,6 +616,7 @@ const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    put_pictures(st);
     return io_ + kChunk;
 }
 

@@ -2,6 +2,7 @@
 #include "models/museglimmer/decide.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <cmath>
@@ -130,6 +131,43 @@ void Session::tensor_decide(const int32_t* tokens, int n, const std::vector<int3
     });
 }
 
+model::Result Session::decide_pictures(std::span<const vision::Rgb> pictures) {
+    picture_rows_.clear();
+    if (pictures.empty()) return {};
+    vision::ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without the image encoder"};
+    std::string err;
+    if (!pictures_) {
+        float* p = nullptr;
+        if (cudaMalloc((void**) &p, (size_t) kChunk * g_.n_embd * 4) != cudaSuccess) {
+            cudaGetLastError();
+            return {model::Status::Error, "museglimmer: no memory for a decision read's pictures"};
+        }
+        pictures_.reset(p);
+        if (!enc.keep_on_card(err)) basalt::log::info("basalt museglimmer", "%s: they are streamed for every picture", err.c_str());
+    }
+    std::vector<vision::ImagePlan> plans;
+    int64_t n = 0;
+    for (const vision::Rgb& p : pictures) {
+        plans.push_back(vision::plan_image(p.w, p.h, enc.geometry().max_image_tokens));
+        n += plans.back().cells();
+    }
+    if (n >= kChunk) return {model::Status::Refused, "museglimmer: the pictures take " + std::to_string(n) + " tokens, a decision read at most " + std::to_string(kChunk)};
+    enc.set_lender({}, {});
+    std::vector<float> none;
+    int at = 0;
+    std::vector<int> rows;
+    for (size_t i = 0; i < pictures.size(); ++i) {
+        const vision::ImagePlan& to = plans[i];
+        if (!enc.run(vision::resize_lanczos(pictures[i], to.w(), to.h()), nullptr, 1, none, err, nullptr, pictures_.get() + (size_t) at * g_.n_embd))
+            return {model::Status::Error, "museglimmer: " + err};
+        rows.push_back(to.cells());
+        at += to.cells();
+    }
+    picture_rows_ = std::move(rows);
+    return {};
+}
+
 model::Result Session::decide(const int32_t* tokens, int state, std::span<const int32_t> blocks, float* rows) {
     if (m_.pack().mx8 || m_.pack().has_stq || m_.cut().split() || m_.has_drafter() || m_.kv_type() != KvType::F16 || m_.kv_host_vmm())
         return {model::Status::NotImplemented, "museglimmer: a decision read needs an NVFP4 pack, --kv fp16, no drafter, one card or tensor mode"};
@@ -138,11 +176,23 @@ model::Result Session::decide(const int32_t* tokens, int state, std::span<const 
     for (int32_t b : blocks) n += b, ok = ok && b > 0;
     if (!ok || n > kChunk || n > m_.context())
         return {model::Status::Refused, "museglimmer: a decision read takes a state and questions of up to " + std::to_string(kChunk) + " tokens"};
+    DecidePlan plan(state, blocks, g_.window);
+    size_t from = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (tokens[i] != g_.image_token) continue;
+        const size_t k = plan.pictures.size();
+        const int64_t i0 = i;
+        while (i < n && tokens[i] == g_.image_token) ++i;
+        if (k >= picture_rows_.size() || i - i0 != picture_rows_[k] || i > state)
+            return {model::Status::Refused, "museglimmer: the state's <|patch|> tokens are not the pictures' rows"};
+        plan.pictures.push_back({(int) i0, (int) (i - i0), pictures_.get() + from * (size_t) g_.n_embd});
+        from += (size_t) (i - i0);
+    }
+    if (plan.pictures.size() != picture_rows_.size()) return {model::Status::Refused, "museglimmer: a picture has no <|patch|> tokens in the state"};
     if (model::Result b = kv_back(n); !b.ok()) return b;
     hist_.clear();
     head_rows_ = 0, mirrored_ = 0;
     stale_ = true;   // the caches hold no conversation after it
-    const DecidePlan plan(state, blocks, g_.window);
     const size_t E = (size_t) g_.n_embd;
     std::string err;
     bool gathered = false;

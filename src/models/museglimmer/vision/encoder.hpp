@@ -36,6 +36,9 @@ public:
     const Geometry& geometry() const;
     /// Use the supplied device scratch in place until release. Only ask for room when the region outgrows it.
     void set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch);
+    /// Keep the layers' weights on the card from now on: a picture then streams nothing. False (the pictures stream them as
+    /// before) when the card has no room.
+    bool keep_on_card(std::string& err);
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;
@@ -45,8 +48,10 @@ public:
     /// The rows of one frame pair (a video group; `b` the second frame) or one picture (`b` null), both already at a plan's
     /// size (whole cells of 28 x `pool` pixels, at most the largest frame's). After ln_post each `pool` x `pool` square of
     /// patches is averaged (fp32, vLLM's _pool_video_features) before the 2 x 2 shuffle: a cell is one row. `shuffled`
-    /// (diagnostic, may be null): the adapter's input rows [cells][4 x width] (bf16 values) as well.
-    bool run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& rows, std::string& err, std::vector<float>* shuffled = nullptr);
+    /// (diagnostic, may be null): the adapter's input rows [cells][4 x width] (bf16 values) as well. `on_card` (may be null):
+    /// device memory the rows go to in place of `rows`, there when the call returns.
+    bool run(const Rgb& a, const Rgb* b, int pool, std::vector<float>& rows, std::string& err, std::vector<float>* shuffled = nullptr,
+             float* on_card = nullptr);
     /// A video's sampled frames (`n` frames of w x h, the video plan's size, RGB, in time order) a two-frame group at a
     /// time (an odd last frame paired with itself), pooled by the geometry's video_pool: `group(rows, n)` takes each
     /// group's rows (false: stop). `per_group` the rows of a group.

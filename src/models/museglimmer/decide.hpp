@@ -2,7 +2,8 @@
 // question blocks after it, no generation. Every block's positions go on from the state's end, as if it alone followed the
 // state. A global layer reads the state both ways, and a block's rows read the state and their own block both ways; a window
 // layer stays causal, over the state and the row's own block. A block never sees another and the state sees none. The answer
-// is a linear readout of the final norm's output at a block's last token, taken by the caller (basalt-decide).
+// is a linear readout of the final norm's output at a block's last token, taken by the caller (basalt-decide). A picture's
+// rows (Session::decide_pictures) stand in for the state's <|patch|> tokens; they follow the state's rules like any others.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -20,6 +21,11 @@ struct DecidePlan {
     std::vector<int32_t> runs[2];   ///< the cells it reads (AttnDecide::runs): the global layers', the window layers'
     std::vector<int32_t> cells;     ///< attn_prep's key tables [rows][kTreeSlots]: position to cell
     std::vector<int32_t> last;      ///< each block's last row
+    struct Picture {
+        int row, n;                 ///< the rows it stands in for
+        const float* from;          ///< and its own [n][n_embd], on the first card
+    };
+    std::vector<Picture> pictures;
 
     DecidePlan(int state, std::span<const int32_t> blocks, int window) {
         const auto row = [&](int p, int b0, int b1) {   // a row of the state (b1 == 0) or of the block [b0, b1)

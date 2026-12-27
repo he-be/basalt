@@ -263,12 +263,18 @@ public:
     /// session_decide.cpp: a decision read (decide.hpp) of `state` tokens and the blocks of tokens after them, at most kChunk in
     /// all: each block's last row after the final norm, fp32 [blocks][n_embd]. The session holds no conversation after it.
     model::Result decide(const int32_t* tokens, int state, std::span<const int32_t> blocks, float* rows);
+    /// [vision] The pictures of the reads from here on (none: text only), encoded onto the first card: the i-th run of
+    /// <|patch|> tokens in a state is the i-th picture's rows, and has as many. The encoder keeps its weights and its
+    /// region on the card between reads.
+    model::Result decide_pictures(std::span<const vision::Rgb> pictures);
     int width() const { return g_.n_embd; }
     float out_mult() const { return g_.out_mult; }
     float softcap() const { return g_.softcap; }
 
 private:
     std::vector<float> final_norm_;   ///< its weights on the host, once a decision was read
+    std::unique_ptr<float, void (*)(float*)> pictures_{nullptr, [](float* p) { cudaFree(p); }};   ///< [vision] decide_pictures' rows [kChunk][n_embd]
+    std::vector<int> picture_rows_;   ///< and how many are each picture's
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     void clear_graphs();
     static model::Result stale() {
