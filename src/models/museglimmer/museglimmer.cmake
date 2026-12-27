@@ -1,12 +1,12 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
+  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/attn_decide.cu src/models/museglimmer/kernels/rows6.cu src/models/museglimmer/kernels/glue.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC stq_dense_kernels ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/placement.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
-  src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
+  src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_decide.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
   src/models/museglimmer/batch_draft.cpp src/models/museglimmer/places.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -16,6 +16,11 @@ target_link_libraries(model_museglimmer PUBLIC adapter_bank model tokenizer engi
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 include(src/models/museglimmer/tensor.cmake)
+
+# decision reads over stdin and stdout (decide.hpp)
+add_executable(basalt-decide src/models/museglimmer/decide_main.cpp)
+target_include_directories(basalt-decide PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(basalt-decide PRIVATE model_museglimmer ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
   # what the adapter answers, and a given pack's metadata (CPU)
@@ -70,6 +75,10 @@ if(BUILD_TESTING)
   add_executable(museglimmer_attn_parity tests/models/museglimmer/attn_parity.cpp)
   target_link_libraries(museglimmer_attn_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
+  # a decision read's attention against a double reference (needs a device)
+  add_executable(museglimmer_attn_decide_parity tests/models/museglimmer/attn_decide_parity.cpp)
+  target_link_libraries(museglimmer_attn_decide_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
+  basalt_gpu_test(NAME museglimmer_attn_decide_parity COMMAND museglimmer_attn_decide_parity)
   # the decode attention against rows=1 and a double reference: chain, tree, and batched across F16/F8/I8/N4
   add_executable(museglimmer_attn_decode_parity tests/models/museglimmer/attn_decode_parity.cpp)
   target_link_libraries(museglimmer_attn_decode_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)

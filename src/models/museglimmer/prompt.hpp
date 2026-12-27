@@ -9,6 +9,7 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
+#include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -30,6 +31,7 @@ class MuseGlimmerModel;
 struct Geometry;
 struct DraftState;
 struct Mat;
+struct DecidePlan;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -47,6 +49,8 @@ public:
     /// `adapter`: the adapter its rows run with (an index into the model's bank, -1: none).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
                int l1 = -1, int adapter = -1);
+    /// The chunks from here on are decision reads of `plan` (decide.hpp; null: ordinary ones again), its tables staged on `st`.
+    void decide(const DecidePlan* plan, cudaStream_t st);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -91,8 +95,9 @@ public:
     /// Layer l's attention up to its heads' rows as the output product takes them (NVFP4 codes, then the token scales), in
     /// outbox(true). The keys and values go to their cells after `before` (the chunk before has read the layer's cells);
     /// `read` is recorded once this chunk has.
+    /// `keep`: only these rows (ascending) go on after the attention, as rows 0 ..
     void tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
-                     cudaEvent_t read, cudaStream_t st);
+                     cudaEvent_t read, cudaStream_t st, const std::vector<int32_t>* keep = nullptr);
     /// Its MLP up to this card's partial sum, packed into outbox(false): of `rows` rows from row r0 on (a row's result does
     /// not depend on the others').
     void tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st);
@@ -100,6 +105,16 @@ public:
     /// over both cards' heads (each card runs all of it), then the MLP's two partial sums of rows r0 ...
     void tensor_attn_sum(int l, int rank, int rows, cudaStream_t st);
     void tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t st);
+    // A decision read's (session_decide.cpp): the attention's output product over card h's heads, this card's own while the
+    // other's cross; the MLP up to the SwiGLU's rows; the down product's outputs c0 .. c0 + cols - 1 of rows r0 .., packed
+    // (rows6.hpp) into outbox(false) at `at`; and the sums.
+    void decide_heads(int l, int rank, int h, int rows, cudaStream_t st);
+    void decide_attn_sum(int l, int rank, int rows, int part, cudaStream_t st);
+    void decide_mlp(int l, int rank, int rows, int part, uint32_t* counters, uint32_t* counts, cudaStream_t st);
+    void decide_other(int l, int rank, int r0, int rows, int64_t outputs, const void* down, cudaStream_t st);   ///< (fp4_dense::flow_other)
+    uint8_t* decide_mid(int r0, bool other) const;   ///< the SwiGLU's rounded rows of the part at r0, this card's or the other's
+    void decide_mlp_sum(int l, int rank, int r0, int rows, int all, cudaStream_t st);
+    size_t decide_row_bytes() const;   ///< of a row of the MLP's partial sums as they cross
     /// What a card sends the other: the attention's rounded heads or the MLP's packed partial sums (tp_pack_rows10), in the
     /// projection output the sublayer leaves unused, and its bytes.
     uint8_t* outbox(bool attn) const { return reinterpret_cast<uint8_t*>(attn ? mlp_ : tmp_); }
@@ -112,6 +127,8 @@ public:
     void free_kv_prefetch();
 
 private:
+    /// The attention of prepared rows: a decision read's or the prompt's.
+    void attend(const AttnPrompt& a, int rows, cudaStream_t st);
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
@@ -126,6 +143,8 @@ private:
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
+    const DecidePlan* plan_read_ = nullptr;                     // a decision read's rows, and on the device:
+    int32_t* decide_ = nullptr;                                 // its runs [2][C][4], then its key tables [C][kTreeSlots]
     void* base_ = nullptr;
     size_t base_bytes_ = 0;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]

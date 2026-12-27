@@ -1,0 +1,45 @@
+// src/models/museglimmer/decide.hpp - a decision read (Mobius-1, a Muse Glimmer fine-tune): one forward over a state and the
+// question blocks after it, no generation. Every block's positions go on from the state's end, as if it alone followed the
+// state. A global layer reads the state both ways, and a block's rows read the state and their own block both ways; a window
+// layer stays causal, over the state and the row's own block. A block never sees another and the state sees none. The answer
+// is a linear readout of the final norm's output at a block's last token, taken by the caller (basalt-decide).
+#pragma once
+
+#include "basalt/models/museglimmer/kernels.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace basalt::models::museglimmer {
+
+/// What a chunk of such rows needs: row r's keys and values go to cell r.
+struct DecidePlan {
+    std::vector<int32_t> pos;       ///< each row's position
+    std::vector<int32_t> runs[2];   ///< the cells it reads (AttnDecide::runs): the global layers', the window layers'
+    std::vector<int32_t> cells;     ///< attn_prep's key tables [rows][kTreeSlots]: position to cell
+    std::vector<int32_t> last;      ///< each block's last row
+
+    DecidePlan(int state, std::span<const int32_t> blocks, int window) {
+        const auto row = [&](int p, int b0, int b1) {   // a row of the state (b1 == 0) or of the block [b0, b1)
+            const int r = (int) pos.size(), s0 = std::min(state, std::max(0, p - window + 1));
+            if (b1 == 0) runs[0].insert(runs[0].end(), {0, state, 0, 0}), runs[1].insert(runs[1].end(), {s0, p + 1, 0, 0});
+            else runs[0].insert(runs[0].end(), {0, state, b0, b1}),
+                runs[1].insert(runs[1].end(), {s0, state, std::max(b0, b0 + p - state - window + 1), r + 1});
+            pos.push_back(p);
+            cells.resize(cells.size() + kTreeSlots);
+            int32_t* t = cells.data() + (size_t) r * kTreeSlots;
+            t[0] = p, t[1] = r;
+        };
+        for (int p = 0; p < state; ++p) row(p, 0, 0);
+        for (int n : blocks) {
+            const int b0 = (int) pos.size();
+            for (int i = 0; i < n; ++i) row(state + i, b0, b0 + n);
+            last.push_back(b0 + n - 1);
+        }
+    }
+    int rows() const { return (int) pos.size(); }
+};
+
+}  // namespace basalt::models::museglimmer

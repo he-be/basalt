@@ -227,6 +227,21 @@ struct AttnPrompt {
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
+/// A decision read's attention (decide.hpp): row r over the cells [u0, u1) and [u2, u3), its four ints at runs + 4 r (either
+/// run may be empty, not both, and they must not overlap), fp16 cells written before, in attn_prompt's arithmetic; the output
+/// times sigmoid(gate). `cells`: the cells written; the caches are flat here (cell c at c, no ring).
+struct AttnDecide {
+    const float* q = nullptr;            ///< [rows][n_head][hd], prepared
+    const float* gate = nullptr;         ///< row r's [n_head * hd] at gate + r * ld_gate
+    int64_t ld_gate = 0;
+    const int32_t* runs = nullptr;       ///< [rows][4], 16-byte aligned
+    LayerShape sh;
+    SegKv kv;
+    int64_t cells = 0;
+    float* out = nullptr;                ///< [rows][n_head][hd]
+};
+void attn_decide(const AttnDecide& a, int rows, void* stream);
+
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// out[r] = rms(row tokens[r] of an NVFP4_PLANES table [n_rows][width]) (no weight): the code times its UE4M3 group scale

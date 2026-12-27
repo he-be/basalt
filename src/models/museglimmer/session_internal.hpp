@@ -260,7 +260,15 @@ public:
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
+    /// session_decide.cpp: a decision read (decide.hpp) of `state` tokens and the blocks of tokens after them, at most kChunk in
+    /// all: each block's last row after the final norm, fp32 [blocks][n_embd]. The session holds no conversation after it.
+    model::Result decide(const int32_t* tokens, int state, std::span<const int32_t> blocks, float* rows);
+    int width() const { return g_.n_embd; }
+    float out_mult() const { return g_.out_mult; }
+    float softcap() const { return g_.softcap; }
+
 private:
+    std::vector<float> final_norm_;   ///< its weights on the host, once a decision was read
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     void clear_graphs();
     static model::Result stale() {
@@ -319,6 +327,8 @@ private:
     // [tensor] tensor_forward.cpp: two-card tensor parallelism
     bool tensor_init(std::string& err);
     bool tensor_sync() const;
+    /// session_decide.cpp: a decision read's rows through both cards, on lane 0.
+    void tensor_decide(const int32_t* tokens, int n, const std::vector<int32_t>& last);
     /// False once a card gave up waiting for the other one: read after a window's sync, whose rows are wrong then.
     bool cards_met() const;
     /// The window's sync, and whether its rows count.

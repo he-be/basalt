@@ -10,8 +10,10 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/museglimmer/rows6.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/museglimmer/decide.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -150,6 +152,30 @@ PromptPath::~PromptPath() {
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (base_) cudaFree(base_);
+    if (decide_) cudaFree(decide_);
+}
+
+void PromptPath::decide(const DecidePlan* plan, cudaStream_t st) {
+    plan_read_ = plan;
+    if (!plan) return;
+    constexpr size_t C = kChunk;
+    if (!decide_ && cudaMalloc((void**) &decide_, C * (8 + kTreeSlots) * 4) != cudaSuccess) {
+        cudaGetLastError();
+        decide_ = nullptr, plan_read_ = nullptr;
+        throw std::runtime_error("out of memory for a decision read's tables");
+    }
+    const auto put = [&](size_t at, const std::vector<int32_t>& v) {   // pageable: copied before the call returns
+        cudaMemcpyAsync(decide_ + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice, st);
+    };
+    put(0, plan->runs[0]), put(4 * C, plan->runs[1]), put(8 * C, plan->cells);
+}
+
+void PromptPath::attend(const AttnPrompt& a, int rows, cudaStream_t st) {
+    if (!plan_read_) return attn_prompt(a, rows, st);
+    AttnDecide d;
+    d.q = a.q, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh, d.kv = a.kv, d.out = a.out, d.cells = rows;
+    d.runs = decide_ + (a.sh.window ? 4 * (size_t) kChunk : 0);
+    attn_decide(d, rows, st);
 }
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
@@ -242,7 +268,7 @@ bool PromptPath::unpark(std::string& err) {
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = plan_read_ ? plan_read_->pos[(size_t) i] : (int32_t) (pos0 + i);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     return io_ + kChunk;
@@ -263,7 +289,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+        io_h_[kChunk + i] = plan_read_ ? plan_read_->pos[(size_t) i] : (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
@@ -473,6 +499,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
+        if (plan_read_) p.tree = decide_ + 8 * (size_t) kChunk;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         AttnPrompt a;
@@ -517,7 +544,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
             }
         }
-        attn_prompt(a, rows, st);
+        attend(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
@@ -574,7 +601,7 @@ const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+        io_h_[kChunk + i] = plan_read_ ? plan_read_->pos[(size_t) i] : (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
@@ -606,7 +633,7 @@ size_t PromptPath::outbox_bytes(bool attn, int rows) const {
 }
 
 void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
-                             cudaEvent_t read, cudaStream_t st) {
+                             cudaEvent_t read, cudaStream_t st, const std::vector<int32_t>* keep) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l, rank);
@@ -619,6 +646,7 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
     p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
     p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
     p.q_out = qp_;
+    if (plan_read_) p.tree = decide_ + 8 * (size_t) kChunk;
     p.kv.c[0] = cache;
     attn_prep(p, rows, st);
     AttnPrompt a;
@@ -629,8 +657,17 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
         a.stage_v = mlp_;
         a.stage_bytes = stage_bytes_;
     }
-    attn_prompt(a, rows, st);
+    attend(a, rows, st);
     cudaEventRecord(read, st);
+    if (keep) {   // ascending: a row moves to a place already read
+        for (size_t i = 0; i < keep->size(); ++i) {
+            const size_t from = (size_t) (*keep)[i];
+            if (from == i) continue;
+            cudaMemcpyAsync(att_ + i * (size_t) qd, att_ + from * (size_t) qd, (size_t) qd * 4, cudaMemcpyDeviceToDevice, st);
+            cudaMemcpyAsync(x_ + i * (size_t) E, x_ + from * (size_t) E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
+        }
+        rows = (int) keep->size();
+    }
     fp4d::quantize(att_, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
 }
 
@@ -667,6 +704,65 @@ void PromptPath::tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t 
     const uint8_t *mine = outbox(false) + at, *other = inbox(false) + at;
     tp_sum_add_norm(x_ + (size_t) r0 * E, rank == 0 ? mine : other, rank == 0 ? other : mine, m_->layer(l, rank).post_ffw, g.post_eps, rows,
                     E, st);
+}
+
+void PromptPath::decide_heads(int l, int rank, int h, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const Mat& o = m_->layer(l, rank).o_half[h];
+    const uint8_t* const in = h == rank ? outbox(true) : inbox(true);
+    fp4d::product_bf16(o.w, o.scale, g.n_embd, o.K, in, reinterpret_cast<const float*>(in + fp4d::act_bytes(rows, o.K)), rows,
+                       reinterpret_cast<uint16_t*>(h == rank ? tmp_ : qg_), g.n_embd, st);   // (the projections in qg_ are spent)
+}
+
+void PromptPath::decide_attn_sum(int l, int rank, int rows, int part, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const LayerWeights& w = m_->layer(l, rank);
+    const size_t E = (size_t) g.n_embd;
+    const auto *mine = reinterpret_cast<const uint16_t*>(tmp_), *other = reinterpret_cast<const uint16_t*>(qg_);
+    for (int r0 = 0; r0 < rows; r0 += part) {   // and each part's MLP input
+        const int m = std::min(part, rows - r0);
+        const NextInput next{w.ffn_norm, g.rms_eps, w.in_gate_up, static_cast<uint8_t*>(a4_) + fp4d::act_bytes(r0, g.n_embd), gs_ + r0, m, 0};
+        sum_add_norm(x_ + r0 * E, (rank == 0 ? mine : other) + r0 * E, (rank == 0 ? other : mine) + r0 * E, w.post_attn, g.post_eps, m, g.n_embd, &next, st);
+    }
+}
+
+// The parts' rounded rows lie one after another: each starts at a tile of 256 tokens.
+void PromptPath::decide_mlp(int l, int rank, int rows, int part, uint32_t* counters, uint32_t* counts, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const LayerWeights& w = m_->layer(l, rank);
+    const int E = g.n_embd;
+    const int64_t F = w.gate.rows;
+    fp4d::FlowPart parts[fp4d::kFlowParts];
+    int n = 0;
+    for (int r0 = 0; r0 < rows; r0 += part, ++n) {
+        const int m = std::min(part, rows - r0);
+        uint8_t* const act = static_cast<uint8_t*>(a4_) + fp4d::act_bytes(r0, E);
+        parts[n] = {act, gs_ + r0, m, decide_mid(r0, false), outbox(false) + (size_t) r0 * decide_row_bytes(), counters + n * fp4d::kFlowCounters, counts + 2 * n};
+    }
+    fp4d::mlp_flow({w.gate.w, w.up.w, w.down.w, w.gate.scale, w.up.scale, w.down.scale, w.in_down, F, E}, parts, n, st);
+}
+
+void PromptPath::decide_other(int l, int rank, int r0, int rows, int64_t outputs, const void* down, cudaStream_t st) {
+    const LayerWeights& w = m_->layer(l, rank);
+    fp4d::flow_other(down, outputs, {w.gate.w, w.up.w, w.down.w, w.gate.scale, w.up.scale, w.down.scale, w.in_down, w.gate.rows, m_->geo().n_embd},
+                     decide_mid(r0, true), rows, inbox(false) + (size_t) r0 * decide_row_bytes(), st);
+}
+
+uint8_t* PromptPath::decide_mid(int r0, bool other) const {   // a4d_ has room for both cards' halves
+    return static_cast<uint8_t*>(a4d_) + fp4d::act_bytes(other ? kChunk : 0, m_->geo().n_ff / 2) + fp4d::act_bytes(r0, m_->geo().n_ff / 2);
+}
+
+size_t PromptPath::decide_row_bytes() const { return row6_bytes(m_->geo().n_embd); }
+
+void PromptPath::decide_mlp_sum(int l, int rank, int r0, int rows, int all, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const int E = g.n_embd;
+    const size_t at = (size_t) r0 * decide_row_bytes();
+    const uint8_t *mine = outbox(false) + at, *other = inbox(false) + at;
+    NextInput next{};   // the next layer's attention input
+    if (l + 1 < g.n_layers) next = {m_->layer(l + 1, rank).attn_norm, g.rms_eps, nullptr, a4_, gs_, all, r0};
+    sum_rows6_add_norm(x_ + (size_t) r0 * E, rank == 0 ? mine : other, rank == 0 ? other : mine, m_->layer(l, rank).post_ffw, g.post_eps, rows,
+                       E, E / fp4d::kFlowPieces, next.act ? &next : nullptr, st);
 }
 
 }  // namespace basalt::models::museglimmer

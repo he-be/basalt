@@ -46,16 +46,21 @@ bool tensor_maps_embedding(const Pack& pack, const model::LoadRequest& req, int6
 /// wait for the first chunk's last one.
 struct PromptLane {
     static constexpr int kParts = 4;                    ///< the MLP's rows cross in parts, each while the next one computes
+    static constexpr int kSends = 4 * kParts + 2;       ///< (a decision read's parts in pieces, and the marks of its share of the other card's MLP)
     static constexpr int kPieces = 16;
     static constexpr size_t kPieceBytes = 4u << 20;     ///< (at least: a send has at most kPieces)
     PromptPath* path[kTensorCards] = {};
     cudaStream_t stream[kTensorCards] = {};
     cudaStream_t copy[kTensorCards] = {};
     cudaEvent_t packed[kTensorCards] = {};              ///< the card's rows to send are ready and its inbox is free
-    cudaEvent_t sent[kTensorCards][kParts] = {};        ///< the card's rows are on the other card
-    cudaStream_t recv[kTensorCards] = {};               ///< without peer access: the copies in, on the receiving card
+    cudaEvent_t sent[kTensorCards][kSends] = {};        ///< the card's rows are on the other card
+    cudaStream_t recv[kTensorCards] = {};               ///< without peer access: the copies in, on the receiving card 
     void* stage[kTensorCards] = {};                     ///< and what the card sends, in page-locked memory
-    cudaEvent_t left[kTensorCards][kParts][kPieces] = {};   ///< and piece i of it there
+    cudaEvent_t left[kTensorCards][kSends][kPieces] = {};   ///< and piece i of it there
+    cudaStream_t first[kTensorCards] = {};              ///< a decision read's: ahead of `stream` where both have blocks to run
+    void* other_down[kTensorCards] = {};                ///< and the last rows of the other card's down matrices, [layer]
+    uint32_t* counters[kTensorCards] = {};              ///< a decision read's: what its MLP kernel has written (fp4_dense::mlp_flow)
+    uint32_t counts[kTensorCards][2 * kParts] = {};     ///< and where they stand once the kernels queued have run
     std::vector<cudaEvent_t> read[kTensorCards];        ///< [layer] the chunk's attention has read the layer's cells
     cudaEvent_t committed = nullptr;                    ///< the chunk's rows are in the drafter's rings
 };

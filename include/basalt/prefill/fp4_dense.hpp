@@ -56,6 +56,36 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream);
 
+constexpr int kFlowParts = 4, kFlowPieces = 13;           ///< mlp_flow's parts of a chunk, and the pieces a part's output leaves in
+constexpr int kFlowCols = 768, kFlowGroups = 16;          ///< the SwiGLU outputs a counter stands for, and a part's most counters
+constexpr int kFlowCounters = kFlowGroups + kFlowPieces;  ///< a part's counters
+struct FlowMlp {
+    const void *gate, *up, *down;                        ///< gate, up [F][E], down [E][F]
+    const float *s_gate, *s_up, *s_down, *mid_scale;     ///< the matrices' scales and the down product's static input scale
+    int64_t F, E;
+};
+struct FlowPart {
+    const void* act;       ///< the MLP's rounded input
+    const float* gs;
+    int64_t tokens;
+    void* mid;             ///< F / kFlowCols groups of flow_group_rows(tokens) * kFlowCols / 2 bytes: the down product's input
+    uint8_t* out;          ///< the down product as packed rows (museglimmer/rows6.hpp) in kFlowPieces pieces of E / kFlowPieces columns
+    uint32_t* counters;    ///< device [kFlowCounters], zeroed once
+    uint32_t* count;       ///< host [2], zeroed with them: what the call takes the counters of the SwiGLU's and of the pieces to
+};
+/// Rows of kFlowCols / 2 bytes from a group of `mid`'s to the next, and the bytes from its start that hold something.
+int flow_group_rows(int64_t tokens);
+size_t flow_group_bytes(int64_t tokens);
+/// swiglu_quantize_static and the down product of up to kFlowParts parts as one kernel: a down block starts beside the last of
+/// its SwiGLU's and takes its input as that is written, and piece i of a part is written once counters[kFlowGroups + i] is at
+/// count[1] (wait_count), before the kernel's end.
+void mlp_flow(const FlowMlp& w, const FlowPart* parts, int n, void* stream);
+/// The last `rows` outputs of the other card's down product, [rows][F] of its matrix at `down` (codes, then scales) over its part's
+/// `mid`, written into its `out` where its own call puts them: the same bits. `w`'s scales are this card's copies.
+void flow_other(const void* down, int64_t rows, const FlowMlp& w, const void* mid, int64_t tokens, uint8_t* out, void* stream);
+/// The stream goes on once the counter (device memory) has reached `count`.
+void wait_count(void* stream, const uint32_t* counter, uint32_t count);
+
 /// product's Add into a BF16 dst (the residual stream): the BF16 value widened, the product added in fp32, rounded once.
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                       int64_t tokens, uint16_t* dst, int64_t ld, void* stream);

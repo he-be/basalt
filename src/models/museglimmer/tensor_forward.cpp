@@ -62,9 +62,11 @@ TensorShared::~TensorShared() {
             for (auto& part : a.left[r])
                 for (cudaEvent_t e : part)
                     if (e) cudaEventDestroy(e);
-            for (cudaStream_t s : {a.copy[r], a.recv[r]})
+            for (cudaStream_t s : {a.copy[r], a.recv[r], a.first[r]})
                 if (s) cudaStreamDestroy(s);
             if (a.stage[r]) cudaFreeHost(a.stage[r]);
+            if (a.counters[r]) cudaFree(a.counters[r]);
+            if (a.other_down[r]) cudaFree(a.other_down[r]);
         }
         if (ahead_stream[r]) cudaStreamDestroy(ahead_stream[r]);
         for (cudaEvent_t e : r == 0 ? std::array{head.packed, head.left, head.merged} : std::array{head.taken, head.done, cudaEvent_t{}})
@@ -98,6 +100,7 @@ bool TensorShared::sync() const {
         if (ahead_stream[r]) ok &= cudaStreamSynchronize(ahead_stream[r]) == cudaSuccess;
         if (r == 1) ok &= cudaStreamSynchronize(stream1) == cudaSuccess;
         if (r == 0 && head.out) ok &= cudaStreamSynchronize(head.out) == cudaSuccess;
+        if (lanes[0].first[r]) ok &= cudaStreamSynchronize(lanes[0].first[r]) == cudaSuccess;
     }
     return ok;
 }
@@ -114,7 +117,8 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
         }
         ok = ok && cudaStreamCreateWithFlags(&ahead_stream[r], cudaStreamNonBlocking) == cudaSuccess;
         for (PromptLane& a : lanes) {
-            ok = ok && cudaStreamCreateWithFlags(&a.copy[r], cudaStreamNonBlocking) == cudaSuccess;
+            ok = ok && cudaStreamCreateWithFlags(&a.copy[r], cudaStreamNonBlocking) == cudaSuccess &&
+                 cudaStreamCreateWithPriority(&a.first[r], cudaStreamNonBlocking, -1) == cudaSuccess;
             event(a.packed[r]);
             for (cudaEvent_t& e : a.sent[p2p ? r : 1 - r]) event(e);   // on the card whose copy brings them in
             if (!p2p) {   // the main card also sends the embedded rows

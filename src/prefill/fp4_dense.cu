@@ -13,7 +13,9 @@
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/silu.cuh"
+#include "basalt/models/museglimmer/rows6.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -36,7 +38,7 @@ namespace {
 constexpr int kBT = 256;                  // tokens per packed scale tile and full block
 constexpr int kBR = 128;                  // weight rows per block (SwiGLU: 64 gate rows and the same 64 up rows)
 constexpr int kStages = 3;
-constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
+constexpr int kConsumerWarps = 8;         // 4 token shares x 2 row halves
 constexpr int kProducerThreads = 128;     // one warpgroup, so setmaxnreg can move registers to the consumers
 constexpr int kThreads = kConsumerWarps * 32 + kProducerThreads;
 constexpr int kWarpRows = kBR / 2;
@@ -127,6 +129,7 @@ struct alignas(64) TmaDesc {
 static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the descriptor's size");
 static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the build needs /Zc:__cplusplus");
 
+constexpr int kGroupScaleRows = kFlowCols / 256 * kScaleTileBytes / (kFlowCols / 2);
 struct Params {
     TmaDesc a_codes, a_scales, b_codes[2], b_scales[2];
     TmaDesc out;          // the BF16 output rows (SwiGLU's H, a BF16 product's rows or the BF16 add's residual)
@@ -142,8 +145,20 @@ struct Params {
     uint8_t* q_codes;
     uint8_t* q_scales;
     float* q_gs;
-    const float* q_g;
+    const float* q_g;     // (FLOW: the down product's one token scale too)
     int q_cols;
+    // FLOW (mlp_flow): the counters a block's consumer warps raise once its output is written, one per `done_tiles` row tiles;
+    // the counters its input waits for before the stages of each kFlowCols values, and the count that says they are there
+    uint32_t* done;
+    int done_tiles;
+    const uint32_t* need;
+    uint32_t want;
+    // The FP4 rows between are by groups of kFlowCols values: a group's scales (kGroupScaleRows rows of kFlowCols / 2 bytes a token
+    // tile, by 256 values, then by tile), its codes, and room to the end of the last tile. A tensor copy takes whole tiles, and
+    // one that reached into the next group would read it before it is written.
+    int group_rows;       // from one group to the next
+    uint8_t* out6;        // the plain product's output as packed rows (rows6.hpp) in pieces of `piece` columns, from column col0
+    int piece, col0;
 };
 static_assert(offsetof(Params, a_codes) % 64 == 0 && sizeof(TmaDesc) % 64 == 0, "descriptors sit on the map boundary");
 
@@ -177,8 +192,9 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 // the up product of the same outputs), and the output is silu(s_gate g) (s_up u).  ADD: dst += the product.
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).  F32: SwiGLU's output
 // is FP32 (dst), stored from the accumulators as the plain product's is.
-template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
-__global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+// FLOW: mlp_flow's blocks; F32's outputs only.
+template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32, bool FLOW = false>
+__device__ __forceinline__ void tile_block(const Params& p, int block) {
     constexpr int kWarpTokens = BT / 4, kMmaTokens = kWarpTokens / 16;
     constexpr int kSlabBytes = BT * kSlabRows * 2;
     constexpr int branches = SWIGLU ? 2 : 1;
@@ -199,8 +215,8 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     unsigned char* tile = shared_bytes;
 
     // token tiles fastest: the CTAs that run together share one weight tile, so the matrix is read about once
-    const int tok_tile = (int) blockIdx.x % p.tok_tiles;
-    const int row_begin = ((int) blockIdx.x / p.tok_tiles) * loaded_rows;
+    const int tok_tile = block % p.tok_tiles;
+    const int row_begin = (block / p.tok_tiles) * loaded_rows;
     const int token_begin = tok_tile * kBT;
     const int K = p.K;
     const int ktiles = K / 128;
@@ -223,8 +239,24 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         // the producer warp: every lane keeps the ring's pace (so the lanes can each do a share of the copies and
         // prefetches below), the first lane issues the tensor copies
         const bool lead = threadIdx.x == 0;
+        [[maybe_unused]] uint32_t there = 0xffffffffu;   // FLOW: the groups of input columns known to be written
+        if constexpr (FLOW && !SWIGLU)
+            if (p.need) there = __ballot_sync(0xffffffffu, (int) threadIdx.x < p.K / kFlowCols && (int) (__ldcg(p.need + min((int) threadIdx.x, p.K / kFlowCols - 1)) - p.want) >= 0);
         const auto issue = [&](int kt) {
             const int stage = kt % kStages;
+            if constexpr (FLOW && !SWIGLU) {
+                const int c = kt * 128 / kFlowCols;
+                if (!(there >> c & 1u)) {
+                    if (lead)
+                        while ((int) (__ldcg(p.need + c) - p.want) < 0) {}
+                    __syncwarp();
+                    there |= 1u << c;
+                }
+                if (kt * 128 % kFlowCols == 0) {   // what the counter stands for is seen from here on, by the tensor copies too
+                    __threadfence();
+                    asm volatile("fence.proxy.async;" ::: "memory");
+                }
+            }
             mbar_wait(&sh.empty[stage], 1u ^ ((kt / kStages) & 1u));
             if (lead) {
                 constexpr uint32_t kScaleBytes = BT * 16;
@@ -232,14 +264,20 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 // a scale tile covers two K stages: fetched on the even one, the odd one expects that many bytes fewer
                 const bool load_scales = (kt & 1) == 0;
                 mbar_expect_tx(&sh.full[stage], load_scales ? kTx : kTx - kScaleBytes);
-                tma_load_2d(sh.a_codes[stage], a_codes_map, kt * 64, token_begin, &sh.full[stage]);
+                constexpr int kGroupStages = kFlowCols / 128;
+                if constexpr (FLOW && !SWIGLU)
+                    tma_load_2d(sh.a_codes[stage], a_codes_map, kt % kGroupStages * 64, kt / kGroupStages * p.group_rows + p.tok_tiles * kGroupScaleRows + token_begin, &sh.full[stage]);
+                else
+                    tma_load_2d(sh.a_codes[stage], a_codes_map, kt * 64, token_begin, &sh.full[stage]);
 #pragma unroll
                 for (int b = 0; b < branches; ++b)
                     tma_load_2d(sh.b_codes[stage] + b * loaded_rows * 64, b_codes_map[b], kt * 64, row_begin,
                                 &sh.full[stage]);
                 if (load_scales) {
-                    const int scale_tile = tok_tile * (K / 256) + kt / 2;
-                    tma_load_2d(sh.a_scale4[(kt / 2) % kScaleSlots], a_scales_map, 0, scale_tile * 16, &sh.full[stage]);
+                    int scale_row = (tok_tile * (K / 256) + kt / 2) * 16;
+                    if constexpr (FLOW && !SWIGLU)
+                        scale_row = kt / kGroupStages * (p.group_rows * (kFlowCols / 2) / 256) + (kt % kGroupStages / 2 * p.tok_tiles + tok_tile) * 16;
+                    tma_load_2d(sh.a_scale4[(kt / 2) % kScaleSlots], a_scales_map, 0, scale_row, &sh.full[stage]);
                 }
 #pragma unroll
                 for (int b = 0; b < branches; ++b) {
@@ -304,7 +342,9 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
     const int ct = (int) threadIdx.x - kProducerThreads;
     const int lane = ct & 31, warp = ct >> 5;
-    const int warp_m = warp >> 1, warp_n = warp & 1;   // token quarter, row half
+    const int warp_m = warp >> 1, warp_n = warp & 1;   // every fourth 16-token fragment, row half
+    // the fragments are dealt to the warps in turn, so a tile that is partly live costs its live fragments
+    const auto first_token = [&](int mm) { return (mm * 4 + warp_m) * 16; };
 
     const int a_matrix = lane >> 3;
     const int a_row_offset = (lane & 7) + ((a_matrix & 1) << 3);
@@ -330,7 +370,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
 #pragma unroll
                 for (int mm = 0; mm < kMmaTokens; ++mm) {
                     if (mm >= decltype(live)::value) continue;
-                    const int plane_row = warp_m * kWarpTokens + mm * 16;
+                    const int plane_row = first_token(mm);
                     const int row = plane_row + a_row_offset;
                     const int lb = k64 * 32 + a_column_byte;
                     const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
@@ -368,12 +408,25 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     // A short block owns the first half of the only scale tile. The unused half is zero in
     // quantize_static's packed layout too. Each writer owns both bytes.
     const auto store_scale = [&](int t, int b, uint8_t value) {
+        if constexpr (FLOW) {
+            constexpr int kGroup = kFlowCols / 16;
+            p.q_scales[(int64_t) (b / kGroup) * p.group_rows * (kFlowCols / 2) + (b % kGroup / 16 * p.tok_tiles + t / kBT) * kScaleTileBytes + (t % kBT) * 16 + (b & 15)] = value;
+            return;
+        }
         const int64_t tile = (int64_t) (t / kBT) * (p.q_cols / 256) + b / 16;
         uint8_t* dst = p.q_scales + tile * kScaleTileBytes + (t % kBT) * 16 + (b & 15);
         *dst = value;
         if constexpr (BT == kBT / 2) dst[BT * 16] = 0;
     };
-    const int live_fragments = (p.tokens - token_begin - warp_m * kWarpTokens + 15) / 16;
+    const auto count = [&] {   // FLOW: the warp's outputs are written
+        if constexpr (FLOW) {
+            asm volatile("fence.proxy.async;" ::: "memory");
+            __threadfence();
+            __syncwarp();
+            if (lane == 0 && p.done) atomicAdd(p.done + (block / p.tok_tiles) / p.done_tiles, 1u);
+        }
+    };
+    const int live_fragments = (min((p.tokens - token_begin + 15) / 16, BT / 16) - warp_m + 3) / 4;
     if (live_fragments > 0) {
         with_live<kMmaTokens>(live_fragments, consume);
     } else {   // no live token: the barrier protocol alone keeps the producer's refills going
@@ -390,9 +443,10 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         if constexpr (SWIGLU && F32)
             if (p.q_codes)   // a quantized SwiGLU: its tokens' scales of the warp's two groups are zero
                 for (int i = lane; i < kWarpTokens * 2; i += 32) {
-                    const int t = token_begin + warp_m * kWarpTokens + i / 2, b = (row_begin + warp_n * 32) / 16 + (i & 1);
+                    const int t = token_begin + first_token(i / 32) + (i / 2) % 16, b = (row_begin + warp_n * 32) / 16 + (i & 1);
                     store_scale(t, b, 0);
                 }
+        count();
         return;
     }
 
@@ -410,7 +464,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         for (int mm = 0; mm < kMmaTokens; ++mm)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int tl = warp_m * kWarpTokens + mm * 16 + (lane >> 2) + 8 * h;
+                const int tl = first_token(mm) + (lane >> 2) + 8 * h;
                 const float g = sh.gs[tl];
                 if constexpr (SWIGLU) {
                     // the thread's pair of output fragment f: token row tl, 16-byte piece 4 warp_n + f (swizzled by the token)
@@ -459,7 +513,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 for (int mm = 0; mm < kMmaTokens; ++mm)
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        const int t = token_begin + warp_m * kWarpTokens + mm * 16 + (lane >> 2) + 8 * h;
+                        const int t = token_begin + first_token(mm) + (lane >> 2) + 8 * h;
                         float m = amax[mm][h];
                         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
                         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
@@ -467,12 +521,55 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     }
             }
         }
+    } else if constexpr (FLOW && !SWIGLU) {
+        // rows6.hpp's packed rows: a group of 32 outputs is four fragments over the token's four lanes, 16 codes two of them
+        const int r0 = p.col0 + row_begin + warp_n * kWarpRows, piece = r0 / p.piece, col = r0 % p.piece;
+        const size_t row_bytes = models::museglimmer::row6_bytes(p.piece);
+        uint8_t* const out = p.out6 + (size_t) piece * p.tokens * row_bytes;
+#pragma unroll
+        for (int mm = 0; mm < kMmaTokens; ++mm)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int t = token_begin + first_token(mm) + (lane >> 2) + 8 * h, pair = lane & 3;
+                const bool live = t < p.tokens;   // (a dead token's lanes take part in the shuffles alone)
+                const float alpha = live ? __fmul_rn(*p.q_g, s0) : 0.0f;
+                uint32_t* const words = reinterpret_cast<uint32_t*>(out + (size_t) t * row_bytes);
+#pragma unroll
+                for (int grp = 0; grp < 2; ++grp) {
+                    float v[4][2], m = 0.0f;
+#pragma unroll
+                    for (int f = 0; f < 4; ++f)
+#pragma unroll
+                        for (int e = 0; e < 2; ++e) v[f][e] = __fmul_rn(acc[mm][4 * grp + f][2 * h + e], alpha), m = fmaxf(m, fabsf(v[f][e]));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                    const float s = __bfloat162float(__float2bfloat16_ru(m * (1.0f / 31.0f)));   // rounded up: no code passes 31
+                    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+#pragma unroll
+                    for (int q = 0; q < 2; ++q) {   // value i at bit 6 i: the lane's are 2 pair, 2 pair + 1 and those 8 on
+                        uint32_t w[3] = {};
+#pragma unroll
+                        for (int f = 0; f < 2; ++f) {
+                            const uint32_t two = ((uint32_t) __float2int_rn(v[2 * q + f][0] * inv) & 63u) | ((uint32_t) __float2int_rn(v[2 * q + f][1] * inv) & 63u) << 6;
+                            const uint64_t bits = (uint64_t) two << (12 * pair + 16 * f);   // 48 bits a fragment, at bit 0 or 48
+                            w[f] |= (uint32_t) bits, w[f + 1] |= (uint32_t) (bits >> 32);
+                        }
+#pragma unroll
+                        for (int k = 0; k < 3; ++k) {
+                            w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 1);
+                            w[k] |= __shfl_xor_sync(0xffffffffu, w[k], 2);
+                        }
+                        if (live && pair < 3) words[(col / 16 + 2 * grp + q) * 3 + pair] = w[pair];
+                    }
+                    if (live && pair == 3) reinterpret_cast<uint16_t*>(words + p.piece / 16 * 3)[col / 32 + grp] = kernels::bf16_from_f32(s);
+                }
+            }
     } else {
 #pragma unroll
         for (int mm = 0; mm < kMmaTokens; ++mm)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int t = token_begin + warp_m * kWarpTokens + mm * 16 + (lane >> 2) + 8 * h;
+                const int t = token_begin + first_token(mm) + (lane >> 2) + 8 * h;
                 // a quantized SwiGLU runs every token of the tile, as zeros past the call's (their group shuffles take
                 // the whole warp, and their scales are zero)
                 const bool live = t < p.tokens;
@@ -525,11 +622,13 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                         }
                         const int b = (row_begin + warp_n * 32) / 16 + grp;   // the group's index in the row
                         if ((lane & 3) == grp) {
-                            if (live) *reinterpret_cast<uint2*>(p.q_codes + (int64_t) t * (p.q_cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
+                            uint8_t* at = p.q_codes + (int64_t) t * (p.q_cols / 2) + 8 * b;
+                            if constexpr (FLOW) at = p.q_codes + ((int64_t) (b / (kFlowCols / 16)) * p.group_rows + p.tok_tiles * kGroupScaleRows + t) * (kFlowCols / 2) + 8 * (b % (kFlowCols / 16));
+                            if (live) *reinterpret_cast<uint2*>(at) = make_uint2(w[0], w[1]);
                             store_scale(t, b, (uint8_t) sb);
                         }
                     }
-                    if (live && row_begin == 0 && warp_n == 0 && (lane & 3) == 0) p.q_gs[t] = qg;
+                    if (live && p.q_gs && row_begin == 0 && warp_n == 0 && (lane & 3) == 0) p.q_gs[t] = qg;
                     continue;
                 }
                 const int r0 = row_begin + warp_n * kWarpRows + 2 * (lane & 3);
@@ -546,6 +645,27 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+    count();
+}
+
+template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
+__global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+    tile_block<BT, SWIGLU, ADD, BF, F32>(p, (int) blockIdx.x);
+}
+
+struct Flow {
+    Params p[2 * kFlowParts];   // each part's SwiGLU, then its down product
+    int end[2 * kFlowParts];    // the blocks before the next one's
+};
+// flow_other's
+__global__ __launch_bounds__(kThreads, 1) void other_kernel(const __grid_constant__ Params p) { tile_block<kBT, false, false, false, false, true>(p, (int) blockIdx.x); }
+// The blocks start in their order, so those a down block waits for are done or on an SM.
+__global__ __launch_bounds__(kThreads, 1) void flow_kernel(const __grid_constant__ Flow f) {
+    int i = 0, first = 0;
+    while ((int) blockIdx.x >= f.end[i]) first = f.end[i++];
+    const int block = (int) blockIdx.x - first;
+    if (i & 1) tile_block<kBT, false, false, false, false, true>(f.p[i], block);
+    else tile_block<kBT, true, false, false, true, true>(f.p[i], block);
 }
 
 // A supplied row maximum makes all 16-value groups independent. The other paths
@@ -728,17 +848,10 @@ RereadShape reread_shape(int64_t rows, int64_t cols) {
     return {(unsigned) (padded(rows) / 8), 256, 0};
 }
 
-template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
-void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s) {
+// The input's, the weights' and the call's sizes in `p`.
+template <int BT, bool SWIGLU>
+void maps(Params& p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
-    static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
-    int dev = 0;
-    ck(cudaGetDevice(&dev), "device");
-    if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
-    if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(kernel<BT, SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
-        configured[dev].store(true, std::memory_order_release);
-    }
     const uint8_t* a = (const uint8_t*) act;
     const int64_t code_bytes = tokens * (K / 2);
     p.a_codes = map_2d(a, K / 2, tokens, K / 2, 64, BT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation codes");
@@ -751,15 +864,28 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
         p.b_scales[b] = map_2d(wb + rows * K / 2, 16, (uint64_t) rows * K / 256, 16, 16, 64, CU_TENSOR_MAP_SWIZZLE_NONE,
                                CU_TENSOR_MAP_L2_PROMOTION_NONE, "weight scales");
     }
+    p.K = (int) K;
+    p.tokens = (int) tokens;
+    p.tok_tiles = (int) ((tokens + kBT - 1) / kBT);
+}
+
+template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
+void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s) {
+    static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "device");
+    if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    if (!configured[dev].load(std::memory_order_acquire)) {
+        ck(cudaFuncSetAttribute(kernel<BT, SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
+        configured[dev].store(true, std::memory_order_release);
+    }
+    maps<BT, SWIGLU>(p, w0, w1, rows, K, act, tokens);
     if constexpr ((SWIGLU && !F32) || BF) {   // the BF16 rows a block's tile is stored to (and, for the add, loaded from)
         const void* out = SWIGLU ? (const void*) p.hdst : (const void*) p.dst;
         p.out = map_2d(out, (uint64_t) rows, (uint64_t) tokens, (uint64_t) p.ld * 2, kSlabRows, BT, CU_TENSOR_MAP_SWIZZLE_128B,
                        CU_TENSOR_MAP_L2_PROMOTION_NONE, "output rows", CU_TENSOR_MAP_DATA_TYPE_UINT16);
     }
-    p.K = (int) K;
-    p.tokens = (int) tokens;
-    p.tok_tiles = (int) ((tokens + kBT - 1) / kBT);
-    const int64_t row_tiles = rows / loaded_rows;
+    const int64_t row_tiles = rows / (kBR / (SWIGLU ? 2 : 1));
     kernel<BT, SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
     ck(cudaGetLastError(), "product");
 }
@@ -878,6 +1004,80 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     p.ld = ld;
     if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
     else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+}
+
+int flow_group_rows(int64_t tokens) { return (int) (padded(tokens) + padded(tokens) / kBT * kGroupScaleRows); }
+size_t flow_group_bytes(int64_t tokens) { return (size_t) (tokens + padded(tokens) / kBT * kGroupScaleRows) * (kFlowCols / 2); }
+
+namespace {
+void flow_smem(const void* f, int which) {   // the shared-memory opt-in is per device and per kernel
+    static std::atomic<bool> configured[2][64];
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "device");
+    if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    if (configured[which][dev].load(std::memory_order_acquire)) return;
+    ck(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
+    configured[which][dev].store(true, std::memory_order_release);
+}
+
+// A down block's input is by groups: the maps of its codes and scales.
+void grouped(Params& p, const void* mid, int64_t F, int64_t tokens) {
+    const uint8_t* m = (const uint8_t*) mid;
+    p.group_rows = flow_group_rows(tokens);
+    const int64_t bytes = F / kFlowCols * p.group_rows * (kFlowCols / 2);
+    p.a_codes = map_2d(m, kFlowCols / 2, bytes / (kFlowCols / 2), kFlowCols / 2, 64, kBT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation codes");
+    p.a_scales = map_2d(m, 256, bytes / 256, 256, 256, kBT / 16, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation scales");
+}
+}  // namespace
+
+void flow_other(const void* down, int64_t rows, const FlowMlp& w, const void* mid, int64_t tokens, uint8_t* out, void* stream) {
+    check(down, down, rows, w.F, tokens, mid, out, w.E, "flow_other");
+    flow_smem((const void*) other_kernel, 1);
+    Params p{};
+    p.q_g = w.mid_scale, p.ws[0] = w.s_down, p.out6 = out, p.piece = (int) w.E / kFlowPieces, p.col0 = (int) (w.E - rows);
+    maps<kBT, false>(p, down, nullptr, rows, w.F, mid, tokens);
+    grouped(p, mid, w.F, tokens);
+    other_kernel<<<(unsigned) (rows / kBR * p.tok_tiles), kThreads, kSmem, (cudaStream_t) stream>>>(p);
+    ck(cudaGetLastError(), "flow_other");
+}
+
+void mlp_flow(const FlowMlp& w, const FlowPart* parts, int n, void* stream) {
+    if (n < 1 || n > kFlowParts || w.F % kFlowCols || w.F / kFlowCols > kFlowGroups || w.E % (128 * kFlowPieces)) ck(cudaErrorInvalidValue, "mlp_flow");
+    flow_smem((const void*) flow_kernel, 0);
+    Flow f{};
+    int blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        const FlowPart& a = parts[i];
+        check(w.gate, w.up, w.F, w.E, a.tokens, a.act, a.mid, w.F, "mlp_flow");
+        check(w.down, w.down, w.E, w.F, a.tokens, a.mid, a.out, w.E, "mlp_flow");
+        Params &g = f.p[2 * i], &d = f.p[2 * i + 1];
+        g.gs = a.gs, g.ws[0] = w.s_gate, g.ws[1] = w.s_up;
+        g.q_codes = (uint8_t*) a.mid, g.q_g = w.mid_scale, g.q_cols = (int) w.F;
+        maps<kBT, true>(g, w.gate, w.up, w.F, w.E, a.act, a.tokens);
+        g.group_rows = flow_group_rows(a.tokens), g.q_scales = g.q_codes;
+        d.q_g = w.mid_scale, d.ws[0] = w.s_down, d.out6 = a.out, d.piece = (int) w.E / kFlowPieces;
+        maps<kBT, false>(d, w.down, nullptr, w.E, w.F, a.mid, a.tokens);
+        grouped(d, a.mid, w.F, a.tokens);
+        g.done = a.counters, g.done_tiles = kFlowCols / (kBR / 2);
+        d.done = a.counters + kFlowGroups, d.done_tiles = d.piece / kBR;
+        a.count[0] += (uint32_t) (g.done_tiles * g.tok_tiles * kConsumerWarps), a.count[1] += (uint32_t) (d.done_tiles * d.tok_tiles * kConsumerWarps);
+        d.need = a.counters, d.want = a.count[0];
+        f.end[2 * i] = blocks += (int) w.F / (kBR / 2) * g.tok_tiles;
+        f.end[2 * i + 1] = blocks += (int) w.E / kBR * d.tok_tiles;
+    }
+    flow_kernel<<<(unsigned) blocks, kThreads, kSmem, (cudaStream_t) stream>>>(f);
+    ck(cudaGetLastError(), "mlp_flow");
+}
+
+void wait_count(void* stream, const uint32_t* counter, uint32_t count) {
+    static const auto f = [] {
+        void* q = nullptr;
+        cudaDriverEntryPointQueryResult r{};
+        if (cudaGetDriverEntryPointByVersion("cuStreamWaitValue32", &q, 12000, cudaEnableDefault, &r) != cudaSuccess || r != cudaDriverEntryPointSuccess)
+            ck(cudaErrorNotSupported, "cuStreamWaitValue32");
+        return reinterpret_cast<CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned)>(q);
+    }();
+    if (f((CUstream) stream, (CUdeviceptr) counter, count, CU_STREAM_WAIT_VALUE_GEQ) != CUDA_SUCCESS) ck(cudaErrorUnknown, "cuStreamWaitValue32");
 }
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
