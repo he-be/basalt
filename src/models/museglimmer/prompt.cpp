@@ -153,6 +153,7 @@ PromptPath::~PromptPath() {
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (base_) cudaFree(base_);
     if (decide_) cudaFree(decide_);
+    if (ext_) cudaFree(ext_);
 }
 
 void PromptPath::decide(const DecidePlan* plan, cudaStream_t st) {
@@ -180,7 +181,7 @@ void PromptPath::put_pictures(cudaStream_t st) {
 void PromptPath::attend(const AttnPrompt& a, int rows, cudaStream_t st) {
     if (!plan_read_) return attn_prompt(a, rows, st);
     AttnDecide d;
-    d.q = a.q, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh, d.kv = a.kv, d.out = a.out, d.cells = rows;
+    d.q = a.q, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh, d.kv = a.kv, d.out = a.out, d.cells = plan_read_->first + rows;
     d.runs = decide_ + (a.sh.window ? 4 * (size_t) kChunk : 0);
     attn_decide(d, rows, st);
 }
@@ -642,7 +643,7 @@ size_t PromptPath::outbox_bytes(bool attn, int rows) const {
 }
 
 void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
-                             cudaEvent_t read, cudaStream_t st, const std::vector<int32_t>* keep) {
+                             cudaEvent_t read, cudaStream_t st, const std::vector<int32_t>* keep, const ExtLayer* ext) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l, rank);
@@ -650,6 +651,7 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
     const int E = g.n_embd;
     const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd, QG = 2 * qd + 2 * kd;
     fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+    if (ext) ext_qgkv(l, rank, rows, *ext, st);
     cudaStreamWaitEvent(st, before, 0);
     Prep p;
     p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;

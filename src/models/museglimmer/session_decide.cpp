@@ -150,6 +150,7 @@ model::Result Session::fp4_encoder(const std::string& path) {
 model::Result Session::decide_pictures(std::span<const vision::Rgb> pictures) {
     picture_rows_.clear();
     if (pictures.empty()) return {};
+    state_.clear();   // its pictures' rows are other ones
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without the image encoder"};
     std::string err;
@@ -188,11 +189,12 @@ model::Result Session::decide(const int32_t* tokens, int state, std::span<const 
     if (m_.pack().mx8 || m_.pack().has_stq || m_.cut().split() || m_.has_drafter() || m_.kv_type() != KvType::F16 || m_.kv_host_vmm())
         return {model::Status::NotImplemented, "museglimmer: a decision read needs an NVFP4 pack, --kv fp16, no drafter, one card or tensor mode"};
     int64_t n = state;
-    bool ok = state > 0 && !blocks.empty();
+    bool ok = state > 0;
     for (int32_t b : blocks) n += b, ok = ok && b > 0;
     if (!ok || n > kChunk || n > m_.context())
         return {model::Status::Refused, "museglimmer: a decision read takes a state and questions of up to " + std::to_string(kChunk) + " tokens"};
     DecidePlan plan(state, blocks, g_.window);
+    if (blocks.empty()) plan.last.push_back(state - 1);   // for the state's cells alone
     size_t from = 0;
     for (int64_t i = 0; i < n; ++i) {
         if (tokens[i] != g_.image_token) continue;
@@ -207,6 +209,7 @@ model::Result Session::decide(const int32_t* tokens, int state, std::span<const 
     if (plan.pictures.size() != picture_rows_.size()) return {model::Status::Refused, "museglimmer: a picture has no <|patch|> tokens in the state"};
     if (model::Result b = kv_back(n); !b.ok()) return b;
     hist_.clear();
+    state_.clear();
     head_rows_ = 0, mirrored_ = 0;
     stale_ = true;   // the caches hold no conversation after it
     const size_t E = (size_t) g_.n_embd;
@@ -236,12 +239,25 @@ model::Result Session::decide(const int32_t* tokens, int state, std::span<const 
     }
     if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
     if (!settled()) return {model::Status::Error, "museglimmer: the decision read failed"};
+    state_.assign(tokens, tokens + state);
+    return final_rows(rows, plan.last.size());
+}
+
+model::Result Session::decide_state(const int32_t* tokens, int state, bool& read) {
+    read = state_.size() != (size_t) state || !std::equal(state_.begin(), state_.end(), tokens);
+    if (!read) return {};
+    std::vector<float> row((size_t) g_.n_embd);
+    return decide(tokens, state, {}, row.data());
+}
+
+model::Result Session::final_rows(float* rows, size_t n) {
+    const size_t E = (size_t) g_.n_embd;
     if (final_norm_.empty()) {
         final_norm_.resize(E);
         if (cudaMemcpy(final_norm_.data(), m_.output_norm(), E * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "museglimmer: the final norm's weights"};
     }
-    for (float* x = rows; x < rows + plan.last.size() * E; x += E) {
+    for (float* x = rows; x < rows + n * E; x += E) {
         double sum = 0;
         for (size_t i = 0; i < E; ++i) sum += (double) x[i] * x[i];
         const float inv = (float) (1.0 / std::sqrt(sum / (double) E + g_.rms_eps));

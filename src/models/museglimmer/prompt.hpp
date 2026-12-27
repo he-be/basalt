@@ -9,6 +9,7 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -17,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <utility>
@@ -32,6 +34,7 @@ struct Geometry;
 struct DraftState;
 struct Mat;
 struct DecidePlan;
+struct ExtLayer;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -95,9 +98,9 @@ public:
     /// Layer l's attention up to its heads' rows as the output product takes them (NVFP4 codes, then the token scales), in
     /// outbox(true). The keys and values go to their cells after `before` (the chunk before has read the layer's cells);
     /// `read` is recorded once this chunk has.
-    /// `keep`: only these rows (ascending) go on after the attention, as rows 0 ..
+    /// `keep`: only these rows (ascending) go on after the attention, as rows 0 .. `ext`: an extension's steps on the projections.
     void tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
-                     cudaEvent_t read, cudaStream_t st, const std::vector<int32_t>* keep = nullptr);
+                     cudaEvent_t read, cudaStream_t st, const std::vector<int32_t>* keep = nullptr, const ExtLayer* ext = nullptr);
     /// Its MLP up to this card's partial sum, packed into outbox(false): of `rows` rows from row r0 on (a row's result does
     /// not depend on the others').
     void tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st);
@@ -115,6 +118,13 @@ public:
     uint8_t* decide_mid(int r0, bool other) const;   ///< the SwiGLU's rounded rows of the part at r0, this card's or the other's
     void decide_mlp_sum(int l, int rank, int r0, int rows, int all, cudaStream_t st);
     size_t decide_row_bytes() const;   ///< of a row of the MLP's partial sums as they cross
+    // An extension's rows (decide_ext.cpp), each step beside its product: ext_heads makes this card's part of A x for the output
+    // product in ext_z(rank), which the other card needs too; ext_attn_sum and ext_mlp stand in for tensor_attn_sum and tensor_mlp.
+    void ext_open(int rank, cudaStream_t st);
+    void ext_heads(int l, int rank, int rows, const ExtLayer& e, cudaStream_t st);
+    void ext_attn_sum(int l, int rank, int rows, const ExtLayer& e, cudaStream_t st);
+    void ext_mlp(int l, int rank, int rows, const ExtLayer& e, cudaStream_t st);
+    float* ext_z(int card) const;   ///< [rows][rank]
     /// What a card sends the other: the attention's rounded heads or the MLP's packed partial sums (tp_pack_rows10), in the
     /// projection output the sublayer leaves unused, and its bytes.
     uint8_t* outbox(bool attn) const { return reinterpret_cast<uint8_t*>(attn ? mlp_ : tmp_); }
@@ -136,6 +146,18 @@ private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;
+    struct ExtDest {
+        kernels::adapter::Factors f;
+        float* y;
+        int64_t ld;
+        int out;
+    };
+    static constexpr int kExtSteps = 6;
+    void ext_step(int l, int step, std::initializer_list<ExtDest> to, const float* x, int in, int rows, cudaStream_t st);
+    void ext_qgkv(int l, int rank, int rows, const ExtLayer& e, cudaStream_t st);
+    float* ext_one() const;   ///< the identity [rank][rank]
+    void* ext_ = nullptr;     // each step's Factors, the identity, both cards' ext_z, the steps' scratch
+    int ext_rank_ = 0;
     size_t stage_bytes_ = 0;
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,

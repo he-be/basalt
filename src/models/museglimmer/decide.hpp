@@ -15,34 +15,36 @@
 
 namespace basalt::models::museglimmer {
 
-/// What a chunk of such rows needs: row r's keys and values go to cell r.
+/// What a chunk of such rows needs: row r's keys and values go to cell first + r.
 struct DecidePlan {
     std::vector<int32_t> pos;       ///< each row's position
     std::vector<int32_t> runs[2];   ///< the cells it reads (AttnDecide::runs): the global layers', the window layers'
     std::vector<int32_t> cells;     ///< attn_prep's key tables [rows][kTreeSlots]: position to cell
-    std::vector<int32_t> last;      ///< each block's last row
+    std::vector<int32_t> last;      ///< each block's last row (of the rows here)
     struct Picture {
         int row, n;                 ///< the rows it stands in for
         const float* from;          ///< and its own [n][n_embd], on the first card
     };
     std::vector<Picture> pictures;
+    int first = 0;                  ///< row 0's cell
 
-    DecidePlan(int state, std::span<const int32_t> blocks, int window) {
+    /// `alone`: the blocks' rows only, behind a state read before (its cells 0 .. state - 1 hold it).
+    DecidePlan(int state, std::span<const int32_t> blocks, int window, bool alone = false) : first(alone ? state : 0) {
         const auto row = [&](int p, int b0, int b1) {   // a row of the state (b1 == 0) or of the block [b0, b1)
-            const int r = (int) pos.size(), s0 = std::min(state, std::max(0, p - window + 1));
+            const int r = first + (int) pos.size(), s0 = std::min(state, std::max(0, p - window + 1));
             if (b1 == 0) runs[0].insert(runs[0].end(), {0, state, 0, 0}), runs[1].insert(runs[1].end(), {s0, p + 1, 0, 0});
             else runs[0].insert(runs[0].end(), {0, state, b0, b1}),
                 runs[1].insert(runs[1].end(), {s0, state, std::max(b0, b0 + p - state - window + 1), r + 1});
             pos.push_back(p);
             cells.resize(cells.size() + kTreeSlots);
-            int32_t* t = cells.data() + (size_t) r * kTreeSlots;
+            int32_t* t = cells.data() + cells.size() - kTreeSlots;
             t[0] = p, t[1] = r;
         };
-        for (int p = 0; p < state; ++p) row(p, 0, 0);
+        for (int p = first; p < state; ++p) row(p, 0, 0);
         for (int n : blocks) {
-            const int b0 = (int) pos.size();
+            const int b0 = first + (int) pos.size();
             for (int i = 0; i < n; ++i) row(state + i, b0, b0 + n);
-            last.push_back(b0 + n - 1);
+            last.push_back((int) pos.size() - 1);
         }
     }
     int rows() const { return (int) pos.size(); }

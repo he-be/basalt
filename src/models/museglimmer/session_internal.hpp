@@ -26,6 +26,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "models/museglimmer/decide_ext.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
@@ -270,11 +271,20 @@ public:
     /// [vision] The decision reads' pictures go through the encoder in W4A4 with the weights of the file `path`
     /// (vision/fp4_tower.hpp), on both cards of a tensor pair that reach each other's memory. Before the first picture.
     model::Result fp4_encoder(const std::string& path);
+    /// decide_ext.cpp: the state alone, for decide_blocks. Nothing runs when the last read's state was the same tokens with the
+    /// same pictures; `read`: it ran.
+    model::Result decide_state(const int32_t* tokens, int state, bool& read);
+    /// An extension's question blocks after that state, `tokens` theirs alone: rows `reads` of them after the final norm.
+    model::Result decide_blocks(const int32_t* tokens, std::span<const int32_t> blocks, const DecideExtension& ext, std::span<const int32_t> reads, float* rows);
+    const MuseGlimmerModel& decide_model() const { return m_; }
     int width() const { return g_.n_embd; }
     float out_mult() const { return g_.out_mult; }
     float softcap() const { return g_.softcap; }
 
 private:
+    std::vector<int32_t> state_;      ///< the last decision read's state: its cells are the caches' first
+    model::Result final_rows(float* rows, size_t n);
+    void tensor_decide_ext(const int32_t* tokens, int n, const DecideExtension& ext);
     std::vector<float> final_norm_;   ///< its weights on the host, once a decision was read
     std::unique_ptr<float, void (*)(float*)> pictures_{nullptr, [](float* p) { cudaFree(p); }};   ///< [vision] decide_pictures' rows [kChunk][n_embd]
     std::vector<int> picture_rows_;   ///< and how many are each picture's
