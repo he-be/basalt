@@ -1,5 +1,6 @@
 // src/models/museglimmer/decide_main.cpp - basalt-decide: decision reads (decide.hpp) over stdin and stdout.
 //   basalt-decide PACK READOUT [--gpus 2]
+// PACK.vision-fp4, when there is such a file, holds the image encoder's matrices in FP4: the pictures are then read in W4A4.
 // READOUT: fp32 [codes][n_embd], little endian, nothing else. A request on stdin is int32s: the state's tokens, the number of
 // questions, the number of pictures (-1: the last request's again), each question's tokens, all the token ids, then per picture
 // its width and height and its RGB bytes. A picture stands in for a run of <|patch|> tokens of the state, one for each of its
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 using namespace basalt;
@@ -51,6 +53,8 @@ int main(int argc, char** argv) {
     f.seekg(0).read(reinterpret_cast<char*>(w.data()), (std::streamsize) bytes);
     if (!f) return std::fprintf(stderr, "%s: cannot read\n", argv[2]), 1;
     const float mult = s.out_mult(), cap = s.softcap();
+    if (const std::string fp4 = std::string(argv[1]) + ".vision-fp4"; std::filesystem::exists(fp4))
+        if (const model::Result e = s.fp4_encoder(fp4); !e.ok()) return std::fprintf(stderr, "pictures: %s\n", e.message.c_str()), 1;
     {   // the encoder's weights, and its room for the largest picture a request brings (1,638,400 pixels), before the first
         const mg::vision::Rgb blank{1280, 1280, std::vector<uint8_t>(1280 * 1280 * 3)};
         if (const model::Result e = s.decide_pictures({&blank, 1}); !e.ok()) return std::fprintf(stderr, "pictures: %s\n", e.message.c_str()), 1;

@@ -137,6 +137,16 @@ void Session::tensor_decide(const int32_t* tokens, int n, const std::vector<int3
     });
 }
 
+model::Result Session::fp4_encoder(const std::string& path) {
+    std::vector<int> devs(1);
+    cudaGetDevice(devs.data());
+    if (sh_->tensor && sh_->tensor->p2p) devs.assign(sh_->tensor->devs, sh_->tensor->devs + kTensorCards);
+    std::string err;
+    if (!m_.encoder().keep_fp4(path, devs, err)) return {model::Status::Error, "museglimmer: " + err};
+    basalt::log::info("basalt museglimmer", "image encoder: W4A4 on %zu card%s", devs.size(), devs.size() > 1 ? "s" : "");
+    return {};
+}
+
 model::Result Session::decide_pictures(std::span<const vision::Rgb> pictures) {
     picture_rows_.clear();
     if (pictures.empty()) return {};

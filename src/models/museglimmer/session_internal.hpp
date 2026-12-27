@@ -267,6 +267,9 @@ public:
     /// <|patch|> tokens in a state is the i-th picture's rows, and has as many. The encoder keeps its weights and its
     /// region on the card between reads.
     model::Result decide_pictures(std::span<const vision::Rgb> pictures);
+    /// [vision] The decision reads' pictures go through the encoder in W4A4 with the weights of the file `path`
+    /// (vision/fp4_tower.hpp), on both cards of a tensor pair that reach each other's memory. Before the first picture.
+    model::Result fp4_encoder(const std::string& path);
     int width() const { return g_.n_embd; }
     float out_mult() const { return g_.out_mult; }
     float softcap() const { return g_.softcap; }

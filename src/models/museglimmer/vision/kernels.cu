@@ -343,18 +343,30 @@ __global__ void post_pool_shuffle_k(const float* x, const int32_t* at, const flo
         y[(size_t) m * 4 * W + (size_t) c * 4 + q] = __float2bfloat16_rn(pool == 1 ? acc[c] : acc[c] * scale);
 }
 
+__global__ void post_shuffle_k(const float* x, const int32_t* slot, int first, const float* w, const float* b, int W, float eps,
+                               __nv_bfloat16* y) {
+    __shared__ float sh[kThreads / 32];
+    const float* xr = x + (size_t) blockIdx.x * W;
+    const int at = slot[blockIdx.x];
+    float mean, inv;
+    row_stats(xr, W, eps, mean, inv, sh);
+    for (int c = threadIdx.x; c < W; c += kThreads)
+        y[(size_t) (at / 4 - first) * 4 * W + (size_t) c * 4 + at % 4] = __float2bfloat16_rn((xr[c] - mean) * inv * w[c] + b[c]);
+}
+
 __global__ void gelu_bf16_k(const float* x, __nv_bfloat16* y, int64_t count) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) y[i] = __float2bfloat16_rn(gelu_erf(x[i]));
 }
 
-__global__ void rms_k(float* x, int cols, float eps) {
+__global__ void rms_k(const float* x, const int32_t* to, float* y, int cols, float eps) {
     __shared__ float sh[kThreads / 32];
-    float* xr = x + (size_t) blockIdx.x * cols;
+    const float* xr = x + (size_t) blockIdx.x * cols;
+    float* yr = y + (size_t) (to ? to[blockIdx.x] : blockIdx.x) * cols;
     float s = 0.f;
     for (int c = threadIdx.x; c < cols; c += kThreads) s += xr[c] * xr[c];
     const float inv = 1.0f / sqrtf(block_sum(s, sh) / (float) cols + eps);
-    for (int c = threadIdx.x; c < cols; c += kThreads) xr[c] *= inv;
+    for (int c = threadIdx.x; c < cols; c += kThreads) yr[c] = xr[c] * inv;
 }
 
 }  // namespace
@@ -412,12 +424,21 @@ void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w,
     if (cells > 0) post_pool_shuffle_k<<<cells, kThreads, (size_t) W * 4, s>>>(x, at, w, b, W, gw, pool, eps, (__nv_bfloat16*) y);
 }
 
+void launch_post_shuffle(const float* x, const int32_t* slot, int first, const float* w, const float* b, int rows, int W, float eps,
+                         uint16_t* y, cudaStream_t s) {
+    if (rows > 0) post_shuffle_k<<<rows, kThreads, 0, s>>>(x, slot, first, w, b, W, eps, (__nv_bfloat16*) y);
+}
+
 void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s) {
     if (count > 0) gelu_bf16_k<<<blocks((size_t) count, 256), 256, 0, s>>>(x, (__nv_bfloat16*) y, count);
 }
 
 void launch_rms(float* x, int rows, int cols, float eps, cudaStream_t s) {
-    if (rows > 0) rms_k<<<rows, kThreads, 0, s>>>(x, cols, eps);
+    if (rows > 0) rms_k<<<rows, kThreads, 0, s>>>(x, nullptr, x, cols, eps);
+}
+
+void launch_rms_to(const float* x, const int32_t* to, int rows, int cols, float eps, float* y, cudaStream_t s) {
+    if (rows > 0) rms_k<<<rows, kThreads, 0, s>>>(x, to, y, cols, eps);
 }
 
 }  // namespace basalt::models::museglimmer::vision

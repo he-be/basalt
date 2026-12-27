@@ -39,6 +39,9 @@ public:
     /// Keep the layers' weights on the card from now on: a picture then streams nothing. False (the pictures stream them as
     /// before) when the card has no room.
     bool keep_on_card(std::string& err);
+    /// keep_on_card for the tower with every layer product in W4A4 (fp4_tower.hpp), the matrices the pack holds in MXFP8 taken
+    /// from `path`, on one or two cards: run's single pictures with `on_card` then go through it.
+    bool keep_fp4(const std::string& path, std::span<const int> devs, std::string& err);
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;

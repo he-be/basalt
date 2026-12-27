@@ -5,6 +5,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
+#include "models/museglimmer/vision/fp4_tower.hpp"
 #include "models/museglimmer/vision/kernels.hpp"
 
 #include <cublas_v2.h>
@@ -75,6 +76,7 @@ struct ImageEncoder::Impl {
     uint8_t* base = nullptr;       // the open region
     uint8_t* owned = nullptr;      // only a separate allocation goes back to the driver
     uint8_t* resident = nullptr;   // every layer's weights on the card (keep_on_card)
+    std::unique_ptr<Fp4Tower> fp4;   // the W4A4 tower (keep_fp4)
     int region_patches = 0;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
@@ -206,7 +208,7 @@ bool ImageEncoder::keep_on_card(std::string& err) {
         return false;
     }
     Impl& m = *impl_;
-    if (m.resident) return true;
+    if (m.resident || m.fp4) return true;
     const uint64_t bytes = (uint64_t) m.g.layers * m.ls.bytes;
     if (cudaMalloc((void**) &m.resident, bytes) != cudaSuccess) {
         cudaGetLastError();
@@ -218,6 +220,27 @@ bool ImageEncoder::keep_on_card(std::string& err) {
     cudaFree(m.resident);
     m.resident = nullptr;
     return false;
+}
+bool ImageEncoder::keep_fp4(const std::string& path, std::span<const int> devs, std::string& err) {
+    if (!impl_) {
+        err = "started without --vision";
+        return false;
+    }
+    Impl& m = *impl_;
+    if (m.fp4) return true;
+    const auto global = [&]<class T>(uint64_t at, const T*& to) { to = reinterpret_cast<const T*>(m.host + at); };
+    TowerWeights w;
+    global(m.g_patch, w.patch), global(m.g_pos, w.position), global(m.g_pre_w, w.pre_w), global(m.g_pre_b, w.pre_b);
+    global(m.g_post_w, w.post_w), global(m.g_post_b, w.post_b);
+    global(m.g_fc1, w.adapter1), global(m.g_fc2, w.adapter2), global(m.g_proj, w.projection);
+    for (int l = 0; l < m.g.layers; ++l) {
+        const uint8_t* b = m.host + m.g_bytes + (uint64_t) l * m.ls.bytes;
+        const auto f = [&](uint64_t at) { return reinterpret_cast<const float*>(b + at); };
+        w.layers.push_back({f(m.ls.ln1w), f(m.ls.ln1b), f(m.ls.ln2w), f(m.ls.ln2b), f(m.ls.qkv_b), f(m.ls.out_b), f(m.ls.up_b), f(m.ls.down_b),
+                            b + m.ls.up, m.up_scale[(size_t) l]});
+    }
+    m.fp4 = Fp4Tower::open(m.g, w, path, devs, err);
+    return m.fp4 != nullptr;
 }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::region_bytes(impl_->g, cells) : 0; }
@@ -459,6 +482,7 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         err = "a picture past the encoder's largest";
         return false;
     }
+    if (m.fp4 && on_card && !b && pool == 1 && !shuffled) return m.fp4->run(a, on_card, err);
     if (!m.open(n, err)) return false;
     const Impl::Region r = m.carve(m.base, m.region_patches);
     cudaStream_t s = m.s;
