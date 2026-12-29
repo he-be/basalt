@@ -58,9 +58,16 @@ void launch_nvfp4_bf16(const uint8_t* planes, int rows, int K, uint16_t* y, cuda
 void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w, const float* b, int gh, int gw, int pool, int W,
                               float eps, uint16_t* y, cudaStream_t s);
 
+/// The shuffle of the unpooled patches alone, from rows of x in any order: row r LayerNormed goes to
+/// y[slot[r] / 4 - first][c * 4 + slot[r] % 4] as bf16 (slot: merged row * 4 + dy * 2 + dx).
+void launch_post_shuffle(const float* x, const int32_t* slot, int first, const float* w, const float* b, int rows, int W, float eps,
+                         uint16_t* y, cudaStream_t s);
+
 /// y[i] = bf16(gelu_erf(x[i])) for `count` values.
 void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s);
 /// Each of `rows` rows of `cols` scaled by rsqrt(mean(x^2) + eps), in place.
 void launch_rms(float* x, int rows, int cols, float eps, cudaStream_t s);
+/// launch_rms's rows, row r to y[to[r]].
+void launch_rms_to(const float* x, const int32_t* to, int rows, int cols, float eps, float* y, cudaStream_t s);
 
 }  // namespace basalt::models::museglimmer::vision

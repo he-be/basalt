@@ -50,6 +50,11 @@ public:
     const Geometry& geometry() const;
     /// Use the supplied device scratch in place until release. Only ask for room when the region outgrows it.
     void set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch);
+    /// Single pictures go through the tower with every layer product in W4A4 from now on (fp4_tower.hpp): its weights, the
+    /// matrices the pack holds in MXFP8 taken from `path`, and its room for the largest picture stay on `device`. Video keeps
+    /// the streamed tower. False (nothing changes) when the file is not the tower's or the card has no room.
+    bool fp4() const;
+    bool keep_fp4(const std::string& path, int device, std::string& err);
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;

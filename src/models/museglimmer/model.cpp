@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -470,6 +471,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
                           (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8, 0, cut_.split()) / (double) kGiB);
+        // PACK.vision-fp4, the image encoder's matrices in FP4: in tensor mode still pictures are then read in W4A4 on the
+        // second card, which has room beside a 1M context where the main card has none
+        if (const std::string fp4 = path + ".vision-fp4"; tensor_ && std::filesystem::exists(fp4)) {
+            std::string why;
+            if (vis_.keep_fp4(fp4, tensor_devs_[1], why))
+                basalt::log::info("basalt museglimmer", "image encoder: still pictures in W4A4, resident on CUDA%d", tensor_devs_[1]);
+            else
+                basalt::log::warn("basalt museglimmer", "image encoder: the streamed one, not W4A4: %s", why.c_str());
+        }
     }
 
     // the context: what the weights leave, less the card's spare
