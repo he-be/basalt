@@ -12,6 +12,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -33,6 +34,10 @@ namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
 namespace mx = basalt::prefill::mxfp8;
 
+/// From these rows a chunk and cells read on, a quantized cache is expanded to fp16 once a chunk.
+constexpr int kExpandRows = 128;
+constexpr int64_t kExpandCells = 4096;
+
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
     uint8_t* base = nullptr;
@@ -53,7 +58,7 @@ struct PromptPath::Carve {
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
                         size_t min_stage_bytes, bool split) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = (size_t) chunk_rows(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     // Device KV expands in slices that fit the two idle projection outputs.
@@ -166,8 +171,8 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) chunk_rows(m.geo()) * 4) != cudaSuccess ||
+        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) chunk_rows(m.geo()) * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -270,7 +275,7 @@ bool PromptPath::unpark(std::string& err) {
     Carve c;
     const int64_t cells = m_->kv_host_vmm() ? m_->context() : 0;
     const size_t min_stage_bytes =
-        (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
+        (m_->kv_host_vmm() && !m_->multi_card() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
     const bool split = m_->cut().split();
@@ -298,6 +303,8 @@ bool PromptPath::unpark(std::string& err) {
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
+
+int PromptPath::cap() const { return chunk_rows(m_->geo()); }
 
 void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* operation, bool reuse) {
     if (status == cudaSuccess) return;
@@ -327,12 +334,12 @@ void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* op
 const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
     if (tokens) std::copy_n(tokens, rows, io_h_);
-    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    for (int i = 0; i < rows; ++i) io_h_[cap() + i] = (int32_t) (pos0 + i);
     const size_t bytes = (size_t) rows * sizeof(*io_h_);
     if (tokens) check_stage(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), st, "token copy");
-    check_stage(cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, bytes, cudaMemcpyHostToDevice, st), st, "position copy");
+    check_stage(cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), bytes, cudaMemcpyHostToDevice, st), st, "position copy");
     check_stage(cudaEventRecord(staged_, st), st, "completion record");
-    return io_ + kChunk;
+    return io_ + cap();
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
@@ -398,8 +405,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
     if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
         // Keep qp_ exclusively as STQ scratch (non-overlapping with qg_+att_ and mlp_)
         const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
-        const int64_t room = (int64_t) kChunk * (3 * qd + 2 * kd);
-        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) kChunk, room / (2 * F)});
+        const int64_t room = (int64_t) cap() * (3 * qd + 2 * kd);
+        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) cap(), room / (2 * F)});
         float *gate = qg_, *up = qg_ + (size_t) slice * F;
         StqPromptScratch lsc = stq_;
         lsc.hi_down = lsc.hi_in;
@@ -421,8 +428,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
         }
         return;
     }
-    const int64_t room = (int64_t) kChunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
-    const int slice = (int) std::min<int64_t>(kChunk, room / (2 * F));
+    const int64_t room = (int64_t) cap() * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
+    const int slice = (int) std::min<int64_t>(cap(), room / (2 * F));
     float *gate = qp_, *up = qp_ + (size_t) slice * F;
     for (int t0 = 0; t0 < rows; t0 += slice) {
         const int n = std::min(slice, rows - t0);
@@ -595,7 +602,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         // A short read can expand the prefetched cells into the same idle planes as a full chunk.
         a.prefetched = used_prefetch;
         const bool need_stage = (stage_host && (!used_prefetch || a.kv_type == KvType::I8)) ||
-                                (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096);
+                                (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= kExpandRows &&
+                                 pos0 + rows >= kExpandCells);
         a.host_vmm = stage_host && !used_prefetch;
         if (need_stage) {
             a.stage_k = tmp_;
@@ -609,7 +617,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
                 // The packed down input is idle until the feed-forward step.
                 a.stage_state = mx8 ? mxh_ : a4d_;
-                a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
+                a.stage_state_bytes = mx8 ? mx::act_bytes(cap(), F) : fp4d::act_bytes(cap(), F);
             }
         }
         attn_prompt(a, rows, st);
@@ -671,6 +679,105 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
+}
+
+const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const int32_t* pos = stage(tokens, rows, pos0, st);
+    const Mat& em = m.embedding();
+    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    return pos;
+}
+
+const int32_t* PromptPath::tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st) {
+    const int E = m_->geo().n_embd;
+    const int32_t* pos = positions(n, pos0, st);
+    check_stage(cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st), st, "picture copy");
+    // Picture rows may be pageable and go away after the call.
+    check_stage(cudaStreamSynchronize(st), st, "picture copy wait");
+    return pos;
+}
+
+void PromptPath::tensor_attn_input(int l, int rank, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    fp4d::rms_norm_quantize(x_, m_->layer(l, rank).attn_norm, g.rms_eps, rows, g.n_embd, a4_, gs_, nullptr, st);
+}
+
+uint8_t* PromptPath::inbox(bool attn) const { return outbox(attn) + (size_t) cap() * m_->geo().n_embd * 2; }
+
+size_t PromptPath::outbox_bytes(bool attn, int rows) const {
+    const Geometry& g = m_->geo();
+    return attn ? fp4d::act_bytes(rows, (int64_t) (g.n_head / 2) * g.hd) + (size_t) rows * sizeof(float)
+                : (size_t) rows * bk::tp_row10_bytes(g.n_embd);
+}
+
+void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
+                             cudaEvent_t read, bool kv_only, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l, rank);
+    const LayerShape& s = w.sh;
+    const int E = g.n_embd;
+    const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd, QG = 2 * qd + 2 * kd;
+    fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+    cudaStreamWaitEvent(st, before, 0);
+    Prep p;
+    p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+    p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+    p.q_out = qp_;
+    p.kv.c[0] = cache;
+    attn_prep(p, rows, st);
+    if (kv_only) {
+        cudaEventRecord(read, st);
+        return;
+    }
+    AttnPrompt a;
+    a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = cache;
+    a.out = att_;
+    if (a.kv_type != KvType::F16 && rows >= kExpandRows && pos0 + rows >= kExpandCells) {
+        a.stage_k = tmp_;
+        a.stage_v = mlp_;
+        a.stage_bytes = stage_bytes_;
+    }
+    attn_prompt(a, rows, st);
+    cudaEventRecord(read, st);
+    fp4d::quantize(att_, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
+}
+
+void PromptPath::tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l, rank);
+    const int E = g.n_embd;
+    const int64_t F = w.gate.rows;
+    float* const y = mlp_ + (size_t) r0 * E;
+    fp4d::rms_norm_quantize_static(x_ + (size_t) r0 * E, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+    fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+    fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, y, E, false, st);
+    bk::tp_pack_rows10(y, outbox(false) + (size_t) r0 * bk::tp_row10_bytes(E), rows, E, st);
+}
+
+void PromptPath::tensor_attn_sum(int l, int rank, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const LayerWeights& w = m_->layer(l, rank);
+    const int E = g.n_embd;
+    for (int h = 0; h < 2; ++h) {   // card 0's heads first on both cards, so both hold the same rows
+        const Mat& o = w.o_half[h];
+        const uint8_t* const in = h == rank ? outbox(true) : inbox(true);
+        fp4d::product(o.w, o.scale, E, o.K, in, reinterpret_cast<const float*>(in + fp4d::act_bytes(rows, o.K)), rows, tmp_, E, h == 1,
+                      st);
+    }
+    add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+}
+
+void PromptPath::tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const int E = g.n_embd;
+    const size_t at = (size_t) r0 * bk::tp_row10_bytes(E);
+    const uint8_t *mine = outbox(false) + at, *other = inbox(false) + at;
+    tp_sum_add_norm(x_ + (size_t) r0 * E, rank == 0 ? mine : other, rank == 0 ? other : mine, m_->layer(l, rank).post_ffw, g.post_eps, rows,
+                    E, st);
 }
 
 }  // namespace basalt::models::museglimmer
