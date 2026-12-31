@@ -219,7 +219,6 @@ public:
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
     }
-    int capacity() const override { return cap_; }
     bool take_rows(int row0, int n, const float* x, const float* coef, std::string& err) override {
         core::OnDevice here(dev_[0]);
         const size_t xr = (size_t) kHcMult * (size_t) g_.n_embd;

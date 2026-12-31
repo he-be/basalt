@@ -47,8 +47,6 @@ public:
     /// runs this machine's layers over the T rows taken, which stand at pos0..
     virtual bool take_rows(int row0, int n, const float* x, const float* coef, std::string& err) = 0;
     virtual bool run_taken(int T, int64_t pos0, bool image, std::string& err) = 0;
-    /// The most rows of a chunk.
-    virtual int capacity() const = 0;
     /// Drains and discards any prefetched next-chunk Engram reads (e.g. on prompt end, rewind or history restore).
     virtual void cancel_ahead() {}
     /// Opens temporary split-mode PeerShare helpers borrowing the idle partner GPU when free VRAM permits. Safe to

@@ -93,14 +93,14 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     // second parks it before it was written, and a killed process would lose it. A copy goes to the writer, the park stays.
     for (size_t i = conversations->size(); !at_exit && i-- > 0 && written < limit;) {
         const basalt::core::SavedConversation& s = conversations->at(i);
-        if (!s.stage_images.empty() || disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) continue;
+        if (!s.stage_images.empty() || disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
         const uint64_t bytes = s.bytes();
         if (!disk.fits(bytes, disk_queue_cap()) || !disk.takes(bytes, disk_queue_cap())) continue;
         if (!capture_admit(bytes, floor)) break;   // no parked conversation is shed for a copy of another
         basalt::core::SavedConversation image = s;
         const size_t tokens = image.live.ids.size();
         // counted only when the next look will not find it to write again
-        if (disk.put(std::move(image), disk_queue_cap()) && disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) {
+        if (disk.put(std::move(image), disk_queue_cap()) && disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) {
             ++written;
             basalt::log::info("basalt serve", "conversation cache: a parked conversation of %zu tokens to disk between "
                               "requests (%llu MiB)", tokens, (unsigned long long) (bytes >> 20));
