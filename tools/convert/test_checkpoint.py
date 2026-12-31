@@ -575,6 +575,44 @@ class TokenizerKvTest(unittest.TestCase):
             with self.assertRaises(S.ConvertError):
                 C.tokenizer_kv(C.Checkpoint(d))
 
+    def test_split_resaved_by_transformers(self):
+        """The split of transformers' Qwen2Tokenizer converts only for qwen3_5, with the model's own in the config."""
+        own = C.QWEN35_HF_SPLIT
+        generic = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
+                   r"|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+        def kv(splits, config, model_type="qwen3_5_text", split={}, byte_level={}):
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "tokenizer.json").write_text(json.dumps({
+                    "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]},
+                    "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                        *({"type": "Split", "pattern": {"Regex": s}, "behavior": "Isolated", "invert": False, **split}
+                          for s in splits),
+                        {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False,
+                         **byte_level}]}}))
+                (d / "tokenizer_config.json").write_text(json.dumps(config))
+                (d / "config.json").write_text(json.dumps({"text_config": {"model_type": model_type, "vocab_size": 3}}))
+                (d / "model-00001-of-00001.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
+                return C.tokenizer_kv(C.Checkpoint(d))
+
+        self.assertEqual(kv([generic], {"pretokenize_regex": own}), kv([own], {}))
+        with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
+            kv([generic], {"pretokenize_regex": own}, "qwen4_moe_text")   # its ignore_merges is lost in the same save
+        for splits, config in (([generic], {}), ([generic], {"pretokenize_regex": generic}),
+                               ([generic], {"pretokenize_regex": r"\s+"}), ([r"\s+"], {"pretokenize_regex": own}),
+                               ([], {"pretokenize_regex": own}), ([generic, r"\s+"], {"pretokenize_regex": own})):
+            with self.subTest(splits=splits, config=config):
+                with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
+                    kv(splits, config)
+        # a step the engine does not run would change the ids without a word; trim_offsets moves offsets only
+        self.assertEqual(kv([generic], {"pretokenize_regex": own}, byte_level={"trim_offsets": False}), kv([own], {}))
+        for step in ({"byte_level": {"add_prefix_space": True}}, {"byte_level": {"use_regex": True}},
+                     {"split": {"behavior": "Removed"}}, {"split": {"invert": True}}):
+            with self.subTest(step=step):
+                with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
+                    kv([generic], {"pretokenize_regex": own}, **step)
+
 
 def csf_encode(scales: np.ndarray):
     """The CSF stream pair of scale bytes [rows, cols]: a row's base is the start of its fullest 16-wide window (at
@@ -766,6 +804,38 @@ class Mxfp8DenseTest(unittest.TestCase):
         small_checkpoint(self.d, self.tens)
         with self.assertRaisesRegex(S.ConvertError, "out_proj\\.weight is F32"):
             self.dense()
+
+    def fp8_alpha(self, code, scale_bits):
+        codes = np.full((48, 256), code, dtype=np.uint8)
+        scales = np.full((48, 1), scale_bits, dtype="<u4").view("<f4")
+        self.tens[self.L + "linear_attn.in_proj_a.weight"] = ("F8_E4M3", codes.shape, codes.tobytes())
+        self.tens[self.L + "linear_attn.in_proj_a.weight_scale"] = ("F32", scales.shape, scales.tobytes())
+        small_checkpoint(self.d, self.tens)
+        return self.dense().bytes("blk.0.ssm_alpha.weight").view("<u2")
+
+    def test_fp8_per_channel_bf16_tensor_rounds_to_nearest_even(self):
+        # E4M3 +1 times two halfway scales (tie down, tie up) and the last scale below overflow.
+        for scale, want in ((0x3f808000, 0x3f80), (0x3f818000, 0x3f82), (0x7f7f7fff, 0x7f7f)):
+            with self.subTest(scale=hex(scale)):
+                np.testing.assert_array_equal(self.fp8_alpha(0x38, scale), np.full(48 * 256, want, dtype="<u2"))
+
+    def test_fp8_per_channel_bf16_overflow_is_refused(self):
+        for code in (0x38, 0xb8):  # E4M3 +1 and -1
+            with self.subTest(code=hex(code)), self.assertRaisesRegex(S.ConvertError, "ssm_alpha.*BF16"):
+                self.fp8_alpha(code, 0x7f7f8000)
+
+    def test_model_q_model_shards_are_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "config.json").write_text("{}")
+            write_safetensors(d / "model-q-model-00001-of-00002.safetensors",
+                              {"a": ("BF16", (2, 2), bytes(8))})
+            write_safetensors(d / "model-q-model-00002-of-00002.safetensors",
+                              {"b": ("BF16", (2, 2), bytes(8))})
+            ck = C.Checkpoint(d)
+            self.assertEqual([p.name for p in ck.shards],
+                             ["model-q-model-00001-of-00002.safetensors", "model-q-model-00002-of-00002.safetensors"])
+            self.assertEqual(ck.order, ["a", "b"])
 
 
 class PleNvfp4Test(unittest.TestCase):
